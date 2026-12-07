@@ -1,29 +1,15 @@
-/* Receives Web Push messages while Pay Up is closed or in the background. */
-self.addEventListener('push', (event) => {
-  const payload = event.data ? event.data.json() : {};
-  const title = payload.title || 'Pay Up';
-  const options = {
-    body: payload.body || 'You have a new payment update.',
-    icon: '/Brutus_Front.png',
-    badge: '/Brutus_Front.png',
-    tag: payload.tag || 'pay-luke-payment',
-    data: { url: payload.url || '/' },
-  };
-
-  event.waitUntil(self.registration.showNotification(title, options));
+// Retire existing registrations when the browser updates this worker.
+self.addEventListener('install', (event) => {
+  event.waitUntil(self.skipWaiting());
 });
 
-self.addEventListener('notificationclick', (event) => {
-  event.notification.close();
-  const destination = new URL(event.notification.data?.url || '/', self.location.origin).href;
+self.addEventListener('activate', (event) => {
   event.waitUntil((async () => {
-    const windows = await clients.matchAll({ type: 'window', includeUncontrolled: true });
-    const existing = windows.find((client) => client.url.startsWith(self.location.origin));
-    if (existing) {
-      await existing.focus();
-      if ('navigate' in existing) await existing.navigate(destination);
-      return;
+    try {
+      const subscription = await self.registration.pushManager.getSubscription();
+      if (subscription) await subscription.unsubscribe();
+    } finally {
+      await self.registration.unregister();
     }
-    await clients.openWindow(destination);
   })());
 });

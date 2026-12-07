@@ -3,7 +3,6 @@ import cors from 'cors';
 import fs from 'fs/promises';
 import path from 'path';
 import crypto from 'crypto';
-import webpush from 'web-push';
 import { fileURLToPath } from 'url';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -13,9 +12,6 @@ const dataPath = path.resolve(__dirname, 'data.json');
 const publicRoot = path.resolve(__dirname, '..');
 const firebaseDbUrl = process.env.FIREBASE_DATABASE_URL?.replace(/\/$/, '');
 const firebaseServiceAccountRaw = process.env.FIREBASE_SERVICE_ACCOUNT_JSON || '';
-const vapidPublicKey = process.env.VAPID_PUBLIC_KEY || '';
-const vapidPrivateKey = process.env.VAPID_PRIVATE_KEY || '';
-const reminderCronSecret = process.env.REMINDER_CRON_SECRET || '';
 const developerAccountName = process.env.DEVELOPER_ACCOUNT_NAME || 'Luke';
 const developerAccountPassword = process.env.DEVELOPER_ACCOUNT_PASSWORD || '';
 const backupCronSecret = process.env.BACKUP_CRON_SECRET || '';
@@ -82,10 +78,6 @@ async function firebaseFetch(pathname, options = {}) {
     ...options,
     headers: { ...options.headers, Authorization: `Bearer ${token}` },
   });
-}
-
-if (vapidPublicKey && vapidPrivateKey) {
-  webpush.setVapidDetails('mailto:admin@payluke.app', vapidPublicKey, vapidPrivateKey);
 }
 
 const defaultData = {
@@ -206,98 +198,6 @@ function validName(name) {
   return /^[a-zA-Z][a-zA-Z '-]{0,30}$/.test(name);
 }
 
-function pushIsConfigured() {
-  return Boolean(vapidPublicKey && vapidPrivateKey);
-}
-
-async function sendPushToUser(user, payload) {
-  if (!pushIsConfigured() || !Array.isArray(user.pushSubscriptions)) return false;
-  let delivered = false;
-  const activeSubscriptions = [];
-  for (const subscription of user.pushSubscriptions) {
-    try {
-      await webpush.sendNotification(subscription, JSON.stringify(payload));
-      activeSubscriptions.push(subscription);
-      delivered = true;
-    } catch (error) {
-      if (error.statusCode !== 404 && error.statusCode !== 410) activeSubscriptions.push(subscription);
-      console.warn('Push delivery failed:', error.statusCode || error.message);
-    }
-  }
-  user.pushSubscriptions = activeSubscriptions;
-  return delivered;
-}
-
-function expenseReminderRecipients(data, expense) {
-  const splitAmong = Array.isArray(expense.splitAmong) ? expense.splitAmong : [];
-  const totalCents = Math.round(Number(expense.amount) * 100);
-  const baseShareCents = splitAmong.length ? Math.floor(totalCents / splitAmong.length) : 0;
-  const remainder = splitAmong.length ? totalCents - baseShareCents * splitAmong.length : 0;
-  return splitAmong
-    .map((name, index) => ({ name, amountCents: baseShareCents + (index < remainder ? 1 : 0) }))
-    .filter(({ name }) => name !== expense.paidBy)
-    .map(({ name, amountCents }) => ({ user: data.users.find((user) => user.name === name), amountCents }))
-    .filter(({ user }) => user)
-    .map(({ user, amountCents }) => ({ userId: user.id, name: user.name, amount: amountCents / 100, dueAt: Date.now() + 24 * 60 * 60 * 1000, reminderSentAt: null }));
-}
-
-function reminderBalancesForPair(data, debtor, creditor) {
-  const debts = [];
-  for (const expense of data.expenses) {
-    if (expense.paidBy !== creditor || !Array.isArray(expense.splitAmong)) continue;
-    const debtorIndex = expense.splitAmong.indexOf(debtor);
-    if (debtorIndex < 0 || debtor === creditor || !expense.splitAmong.length) continue;
-    const totalCents = Math.round(Number(expense.amount) * 100);
-    const baseShareCents = Math.floor(totalCents / expense.splitAmong.length);
-    const remainder = totalCents - baseShareCents * expense.splitAmong.length;
-    debts.push({
-      expenseId: expense.id,
-      createdAt: new Date(expense.createdAt || 0).getTime(),
-      remainingCents: baseShareCents + (debtorIndex < remainder ? 1 : 0)
-    });
-  }
-  debts.sort((a, b) => a.createdAt - b.createdAt);
-
-  const payments = data.settlements
-    .filter((payment) => payment.from === debtor && payment.to === creditor)
-    .sort((a, b) => new Date(a.createdAt || 0).getTime() - new Date(b.createdAt || 0).getTime());
-  for (const payment of payments) {
-    const paidAt = new Date(payment.createdAt || 0).getTime();
-    let paymentCents = Math.round(Number(payment.amount) * 100);
-    for (const debt of debts) {
-      if (paymentCents <= 0) break;
-      if (debt.createdAt > paidAt || debt.remainingCents <= 0) continue;
-      const appliedCents = Math.min(paymentCents, debt.remainingCents);
-      debt.remainingCents -= appliedCents;
-      paymentCents -= appliedCents;
-    }
-  }
-  return new Map(debts.map((debt) => [debt.expenseId, debt.remainingCents / 100]));
-}
-
-function householdBalanceCents(data) {
-  const balances = Object.fromEntries(data.people.map((name) => [name, 0]));
-  for (const expense of data.expenses) {
-    if (!(expense.paidBy in balances) || !Array.isArray(expense.splitAmong) || !expense.splitAmong.length) continue;
-    const totalCents = Math.round(Number(expense.amount) * 100);
-    const baseShareCents = Math.floor(totalCents / expense.splitAmong.length);
-    const remainder = totalCents - baseShareCents * expense.splitAmong.length;
-    expense.splitAmong.forEach((name, index) => {
-      if (name === expense.paidBy || !(name in balances)) return;
-      const shareCents = baseShareCents + (index < remainder ? 1 : 0);
-      balances[expense.paidBy] += shareCents;
-      balances[name] -= shareCents;
-    });
-  }
-  for (const payment of data.settlements) {
-    if (!(payment.from in balances) || !(payment.to in balances)) continue;
-    const amountCents = Math.round(Number(payment.amount) * 100);
-    balances[payment.from] += amountCents;
-    balances[payment.to] -= amountCents;
-  }
-  return balances;
-}
-
 function prepareHousehold(data) {
   if (developerAccountPassword && !strongPassword(developerAccountPassword)) throw new Error('DEVELOPER_ACCOUNT_PASSWORD must use 12+ characters with uppercase, lowercase, and a number.');
   if (configuredHouseholdInviteCode && configuredHouseholdInviteCode.length < 12) throw new Error('HOUSEHOLD_INVITE_CODE must be at least 12 characters.');
@@ -341,7 +241,10 @@ function prepareHousehold(data) {
 
 async function readPreparedData() {
   const data = await readData();
-  if (prepareHousehold(data)) await writeData(data);
+  if (prepareHousehold(data)) {
+    await writeData(data);
+    return readData();
+  }
   return data;
 }
 
@@ -375,6 +278,7 @@ async function requireAuth(request, response, next) {
     const now = Date.now();
     const user = data.users.find((candidate) => Array.isArray(candidate.authSessions) && candidate.authSessions.some((session) => session.tokenHash === tokenHash && Number.isFinite(session.expiresAt) && session.expiresAt > now));
     if (!user) return response.status(401).json({ error: 'Your session has expired. Please sign in again.' });
+    request.authenticatedData = data;
     request.userId = user.id;
     request.sessionTokenHash = tokenHash;
     next();
@@ -453,8 +357,8 @@ app.post('/api/auth/signin', authRateLimit, async (req, res) => {
   }
 });
 
-app.get('/api/auth/me', requireAuth, async (req, res) => {
-  const data = await readPreparedData();
+app.get('/api/auth/me', requireAuth, (req, res) => {
+  const data = req.authenticatedData;
   const user = data.users.find((candidate) => candidate.id === req.userId);
   if (!user) return res.status(401).json({ error: 'Account no longer exists.' });
     res.json({ user: publicUser(user) });
@@ -592,9 +496,6 @@ app.delete('/api/developer/accounts/:id', requireAuth, requireDeveloper, async (
     data.users = data.users.filter((candidate) => candidate.id !== user.id);
     data.budgetExpenses = data.budgetExpenses.filter((expense) => expense.ownerId !== user.id);
     data.people = data.people.filter((person) => person !== user.name);
-    data.expenses.forEach((expense) => {
-      if (expense.paidBy === user.name) expense.reminders = [];
-    });
     await writeData(data);
     res.status(204).end();
   } catch (error) {
@@ -642,72 +543,17 @@ app.put('/api/auth/password', requireAuth, authRateLimit, async (req, res) => {
   }
 });
 
-app.get('/api/push/public-key', requireAuth, (req, res) => {
-  if (!pushIsConfigured()) return res.status(503).json({ error: 'Phone notifications have not been configured yet.' });
-  res.json({ publicKey: vapidPublicKey });
-});
-
-app.post('/api/push/subscribe', requireAuth, async (req, res) => {
+app.get('/api/state', requireAuth, (req, res) => {
   try {
-    if (!pushIsConfigured()) return res.status(503).json({ error: 'Phone notifications have not been configured yet.' });
-    const subscription = req.body?.subscription;
-    if (!subscription?.endpoint || !subscription?.keys?.p256dh || !subscription?.keys?.auth) return res.status(400).json({ error: 'Invalid phone notification subscription.' });
-    const data = await readPreparedData();
-    const user = data.users.find((candidate) => candidate.id === req.userId);
-    if (!user) return res.status(401).json({ error: 'Account no longer exists.' });
-    const subscriptions = Array.isArray(user.pushSubscriptions) ? user.pushSubscriptions : [];
-    user.pushSubscriptions = [...subscriptions.filter((candidate) => candidate.endpoint !== subscription.endpoint), subscription];
-    await writeData(data);
-    res.status(201).json({ subscribed: true });
-  } catch (error) {
-    console.error('POST /api/push/subscribe error:', error);
-    res.status(500).json({ error: 'Could not enable phone notifications.' });
-  }
-});
-
-async function sendDueReminders() {
-  const data = await readPreparedData();
-  let changed = false;
-  const pairBalances = new Map();
-  const balances = householdBalanceCents(data);
-  for (const expense of data.expenses) {
-    for (const reminder of expense.reminders || []) {
-      const pairKey = `${reminder.name}\u0000${expense.paidBy}`;
-      if (!pairBalances.has(pairKey)) pairBalances.set(pairKey, reminderBalancesForPair(data, reminder.name, expense.paidBy));
-      const requestRemaining = Math.max(0, pairBalances.get(pairKey).get(expense.id) ?? Number(reminder.amount));
-      const accountDebt = Math.max(0, -(balances[reminder.name] || 0) / 100);
-      const creditorBalance = Math.max(0, (balances[expense.paidBy] || 0) / 100);
-      const remaining = Math.min(requestRemaining, accountDebt, creditorBalance);
-      if (reminder.reminderSentAt || reminder.dueAt > Date.now() || remaining < 0.005) continue;
-      const user = data.users.find((candidate) => candidate.id === reminder.userId);
-      if (!user) continue;
-      const subscriptionCount = Array.isArray(user.pushSubscriptions) ? user.pushSubscriptions.length : 0;
-      const delivered = await sendPushToUser(user, { title: 'Payment reminder', body: `You still owe ${expense.paidBy} $${remaining.toFixed(2)}. Please pay them or log your payment in Pay Up.`, url: '/', tag: `payment-reminder-${expense.id}` });
-      if ((user.pushSubscriptions?.length || 0) !== subscriptionCount) changed = true;
-      if (delivered) {
-        reminder.reminderSentAt = new Date().toISOString();
-        changed = true;
-      }
-    }
-  }
-  if (changed) await writeData(data);
-}
-
-app.post('/api/push/reminders/run', async (req, res) => {
-  if (!reminderCronSecret || req.get('x-reminder-secret') !== reminderCronSecret) return res.status(401).json({ error: 'Unauthorized reminder job.' });
-  try {
-    await sendDueReminders();
-    res.json({ ok: true });
-  } catch (error) {
-    console.error('POST /api/push/reminders/run error:', error);
-    res.status(500).json({ error: 'Could not send payment reminders.' });
-  }
-});
-
-app.get('/api/state', requireAuth, async (req, res) => {
-  try {
-    const data = await readData();
-    res.json({ people: data.people, expenses: data.expenses, settlements: data.settlements, budgetExpenses: data.budgetExpenses.filter((expense) => expense.ownerId === req.userId), personalReceipts: data.personalReceipts.filter((receipt) => receipt.ownerId === req.userId) });
+    const data = req.authenticatedData;
+    res.json({
+      people: data.people,
+      expenses: data.expenses,
+      settlements: data.settlements,
+      budgetExpenses: data.budgetExpenses.filter((expense) => expense.ownerId === req.userId),
+      personalReceipts: data.personalReceipts.filter((receipt) => receipt.ownerId === req.userId),
+      ...(req.query.includeUser === 'true' && { user: publicUser(data.users.find((user) => user.id === req.userId)) }),
+    });
   } catch (error) {
     console.error('GET /api/state error:', error);
     res.status(500).json({ error: 'Could not read state.' });
@@ -807,7 +653,7 @@ app.delete('/api/personal-receipts/:id', requireAuth, async (req, res) => {
 
 app.post('/api/budget-expenses', requireAuth, async (req, res) => {
   try {
-    const data = await readData();
+    const data = req.authenticatedData;
     const user = data.users.find((candidate) => candidate.id === req.userId);
     const category = String(req.body?.category || '');
     const desc = String(req.body?.desc || '').trim();
@@ -857,7 +703,7 @@ app.delete('/api/budget-expenses/:id', requireAuth, async (req, res) => {
 
 app.post('/api/expenses', requireAuth, async (req, res) => {
   try {
-    const data = await readData();
+    const data = req.authenticatedData;
     const user = data.users.find((candidate) => candidate.id === req.userId);
     const expense = { ...req.body };
     if (!expense || !/^[a-z0-9]{6,64}$/i.test(String(expense.id || ''))) {
@@ -876,15 +722,9 @@ app.post('/api/expenses', requireAuth, async (req, res) => {
     expense.amount = Math.round(Number(expense.amount) * 100) / 100;
     expense.createdBy = user.id;
     expense.createdAt = new Date().toISOString();
-    expense.reminders = expenseReminderRecipients(data, expense);
+    delete expense.reminders;
     data.expenses.unshift(expense);
     await writeData(data);
-    const balances = householdBalanceCents(data);
-    for (const reminder of expense.reminders) {
-      const recipient = data.users.find((candidate) => candidate.id === reminder.userId);
-      const amountOwed = Math.min(Number(reminder.amount), Math.max(0, -(balances[reminder.name] || 0) / 100), Math.max(0, (balances[expense.paidBy] || 0) / 100));
-      if (recipient && amountOwed >= 0.005) await sendPushToUser(recipient, { title: 'New shared expense', body: `${expense.paidBy} paid $${Number(expense.amount).toFixed(2)}. You owe $${amountOwed.toFixed(2)} to ${expense.paidBy}.`, url: '/', tag: `expense-${expense.id}` });
-    }
     res.status(201).json(expense);
   } catch (error) {
     res.status(500).json({ error: 'Could not save expense.' });
@@ -893,9 +733,7 @@ app.post('/api/expenses', requireAuth, async (req, res) => {
 
 app.post('/api/settlements', requireAuth, async (req, res) => {
   try {
-    const data = await readData();
-    const user = data.users.find((candidate) => candidate.id === req.userId);
-    const payment = { ...req.body };
+    const payment = { ...req.body, id: String(req.body?.id || '') };
     if (!payment || !/^[a-z0-9]{6,64}$/i.test(String(payment.id || ''))) {
       return res.status(400).json({ error: 'Invalid payment.' });
     }
@@ -903,15 +741,33 @@ app.post('/api/settlements', requireAuth, async (req, res) => {
     if (!payment.desc || payment.desc.length >= 24 || !Number.isFinite(Number(payment.amount)) || Number(payment.amount) <= 0 || Number(payment.amount) > 100000 || !/^\d{4}-\d{2}-\d{2}$/.test(String(payment.date || ''))) {
       return res.status(400).json({ error: 'Enter a payment description shorter than 24 characters.' });
     }
-    if (!user) return res.status(401).json({ error: 'Account no longer exists.' });
-    if (!user.isDeveloper) payment.from = user.name;
-    if (!data.people.includes(payment.from) || !data.people.includes(payment.to) || payment.from === payment.to) return res.status(400).json({ error: 'Choose valid payment members.' });
     payment.amount = Math.round(Number(payment.amount) * 100) / 100;
-    payment.createdBy = user.id;
+    if (payment.amount <= 0) return res.status(400).json({ error: 'Enter a payment amount of at least one cent.' });
+    payment.createdBy = req.userId;
     payment.createdAt = new Date().toISOString();
-    data.settlements.unshift(payment);
-    await writeData(data);
-    res.status(201).json(payment);
+
+    let data = req.authenticatedData;
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      const user = data.users.find((candidate) => candidate.id === req.userId);
+      if (!user) return res.status(401).json({ error: 'Account no longer exists.' });
+      if (!user.isDeveloper) payment.from = user.name;
+      const existing = data.settlements.find((candidate) => String(candidate.id) === payment.id);
+      if (existing) {
+        const samePayment = existing.createdBy === payment.createdBy
+          && ['from', 'to', 'amount', 'desc', 'date'].every((key) => existing[key] === payment[key]);
+        if (samePayment) return res.json(existing);
+        return res.status(409).json({ error: 'This payment ID is already in use.' });
+      }
+      if (!data.people.includes(payment.from) || !data.people.includes(payment.to) || payment.from === payment.to) return res.status(400).json({ error: 'Choose valid payment members.' });
+      data.settlements.unshift(payment);
+      try {
+        await writeData(data);
+        return res.status(201).json(payment);
+      } catch (error) {
+        if (error.message !== 'Data changed on another device. Refresh and try again.' || attempt === 2) throw error;
+        data = await readData();
+      }
+    }
   } catch (error) {
     res.status(500).json({ error: 'Could not save payment.' });
   }
@@ -977,10 +833,6 @@ app.delete('/api/people/:name', requireAuth, requireDeveloper, async (req, res) 
     res.status(500).json({ error: 'Could not delete person.' });
   }
 });
-
-// Checks every 15 minutes so each reminder is sent shortly after its 24-hour due time.
-// The protected endpoint above also supports an external scheduler for hosts that sleep.
-setInterval(() => sendDueReminders().catch((error) => console.error('Automatic reminder error:', error)), 15 * 60 * 1000);
 
 app.listen(port, () => {
   console.log(`PayMe backend running at http://localhost:${port}`);

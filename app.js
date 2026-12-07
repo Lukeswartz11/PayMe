@@ -32,7 +32,6 @@ const developerInviteForm = document.getElementById('developer-invite-form');
 const developerInviteCode = document.getElementById('developer-invite-code');
 const developerInviteCopy = document.getElementById('developer-invite-copy');
 const developerInviteNote = document.getElementById('developer-invite-note');
-const notificationButton = document.getElementById('notification-button');
 const venmoInfoButton = document.getElementById('venmo-info-button');
 const huntingtonBankButton = document.getElementById('huntington-bank-button');
 const keybankBankButton = document.getElementById('keybank-bank-button');
@@ -230,9 +229,8 @@ function startLiveSync() {
   });
 }
 
-async function initState() {
-  const loaded = await loadState();
-  state = loaded;
+async function initState(initialState) {
+  state = initialState === undefined ? await loadState() : normalizeState(initialState);
   lastSyncSignature = getStateSignature(state);
   renderAll();
   startLiveSync();
@@ -289,18 +287,17 @@ async function deletePersonalReceiptById(id) {
 }
 
 async function createSettlement(settlement) {
-  try {
-    const response = await apiFetch('/api/settlements', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(settlement),
-    });
-    if (!response.ok) throw new Error('Could not create payment');
-    return await response.json();
-  } catch (error) {
-    console.warn('Payment backend unavailable, falling back to local state.', error);
-    return settlement;
-  }
+  const options = {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(settlement),
+  };
+  const response = await apiFetch('/api/settlements', options)
+    .catch(() => apiFetch('/api/settlements', options));
+  const payload = response.headers.get('content-type')?.includes('application/json') ? await response.json() : null;
+  if (!response.ok) throw new Error(payload?.error || 'Could not save payment. Please try again.');
+  if (payload?.id !== settlement.id) throw new Error('Could not confirm the payment. Please try again.');
+  return payload;
 }
 
 async function createPerson(name) {
@@ -1271,13 +1268,20 @@ function paymentLimit() {
   return Math.min(-(balance[paymentFrom.value] || 0), balance[paymentTo.value] || 0);
 }
 
+let paymentSaving = false;
+const paymentAttempts = new Map();
+
+function paymentAttemptKey(payment) {
+  return JSON.stringify([currentUser?.id, payment.from, payment.to, payment.amount, payment.desc, payment.date]);
+}
+
 function updatePaymentLimit() {
   const limit = paymentLimit();
   const canPay = Number.isFinite(limit) && limit > 0.005;
   paymentAmount.max = canPay ? limit.toFixed(2) : '';
   paymentAmount.placeholder = canPay ? `Up to ${money(limit)}` : '0.00';
   paymentAmount.disabled = !canPay;
-  paymentForm.querySelector('button[type="submit"]').disabled = !canPay;
+  paymentForm.querySelector('button[type="submit"]').disabled = paymentSaving || !canPay;
 }
 
 function renderPaymentOptions() {
@@ -1309,6 +1313,7 @@ paymentTo.addEventListener('change', () => {
 
 paymentForm.addEventListener('submit', async (event) => {
   event.preventDefault();
+  if (paymentSaving) return;
   const amount = parseFloat(paymentAmount.value);
   const description = paymentDescription.value.trim();
   const limit = paymentLimit();
@@ -1319,13 +1324,7 @@ paymentForm.addEventListener('submit', async (event) => {
     return;
   }
   paymentDescription.setCustomValidity('');
-  if (amount > limit + 0.005) {
-    alert(`This payment cannot exceed the outstanding ${money(limit)} between these roommates.`);
-    return;
-  }
-
-  const settlement = {
-    id: uid(),
+  const details = {
     from: paymentFrom.value,
     to: paymentTo.value,
     amount,
@@ -1333,9 +1332,25 @@ paymentForm.addEventListener('submit', async (event) => {
     date: paymentDate.value || new Date().toISOString().slice(0, 10),
   };
 
+  const attemptKey = paymentAttemptKey(details);
+  const previousId = paymentAttempts.get(attemptKey);
+  if (!previousId && amount > limit + 0.005) {
+    alert(`This payment cannot exceed the outstanding ${money(limit)} between these roommates.`);
+    return;
+  }
+
+  const settlement = { ...details, id: previousId || uid() };
+  paymentAttempts.set(attemptKey, settlement.id);
+  const accountId = currentUser?.id;
+  paymentSaving = true;
+  updatePaymentLimit();
   try {
     const savedSettlement = await createSettlement(settlement);
-    state.settlements.unshift(savedSettlement);
+    paymentAttempts.delete(attemptKey);
+    if (currentUser?.id !== accountId) return;
+    if (!state.settlements.some((payment) => payment.id === savedSettlement.id)) {
+      state.settlements.unshift(savedSettlement);
+    }
     saveLocalState();
     paymentAmount.value = '';
     paymentDescription.value = '';
@@ -1343,7 +1358,10 @@ paymentForm.addEventListener('submit', async (event) => {
     showPayNow(savedSettlement);
   } catch (error) {
     console.error(error);
-    alert('Could not save payment. Please try again.');
+    if (currentUser?.id === accountId) alert(error.message || 'Could not save payment. Please try again.');
+  } finally {
+    paymentSaving = false;
+    updatePaymentLimit();
   }
 });
 
@@ -1920,44 +1938,6 @@ function escapeHtml(str) {
 // =============================================================
 // ACCOUNT ACCESS
 // =============================================================
-function urlBase64ToUint8Array(value) {
-  const padded = `${value}${'='.repeat((4 - value.length % 4) % 4)}`.replace(/-/g, '+').replace(/_/g, '/');
-  return Uint8Array.from(atob(padded), (character) => character.charCodeAt(0));
-}
-
-function updateNotificationButton() {
-  const supported = 'serviceWorker' in navigator && 'PushManager' in window && 'Notification' in window;
-  notificationButton.hidden = !currentUser || !supported;
-  if (!supported || !currentUser) return;
-  const enabled = Notification.permission === 'granted';
-  notificationButton.disabled = Notification.permission === 'denied';
-  notificationButton.classList.toggle('is-enabled', enabled);
-  notificationButton.textContent = enabled ? 'Alerts on' : 'Enable alerts';
-  notificationButton.setAttribute('aria-label', enabled ? 'Phone alerts are enabled' : 'Enable phone alerts');
-}
-
-async function enablePhoneAlerts() {
-  try {
-    if (Notification.permission === 'denied') throw new Error('Phone notifications are blocked in this browser. Enable them in your phone or browser settings.');
-    const permission = await Notification.requestPermission();
-    if (permission !== 'granted') throw new Error('Phone notification permission was not granted.');
-    const registration = await navigator.serviceWorker.register('/push-sw.js');
-    const keyResponse = await apiFetch('/api/push/public-key');
-    const keyPayload = await keyResponse.json();
-    if (!keyResponse.ok) throw new Error(keyPayload.error || 'Phone notifications are not configured yet.');
-    const subscription = await registration.pushManager.getSubscription()
-      || await registration.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: urlBase64ToUint8Array(keyPayload.publicKey) });
-    const response = await apiFetch('/api/push/subscribe', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ subscription }) });
-    const payload = await response.json();
-    if (!response.ok) throw new Error(payload.error || 'Could not enable phone alerts.');
-    updateNotificationButton();
-  } catch (error) {
-    alert(error.message || 'Could not enable phone alerts.');
-  }
-}
-
-notificationButton.addEventListener('click', enablePhoneAlerts);
-
 function updatePaymentInfoButtons() {
   venmoInfoButton.textContent = currentUser?.venmo ? 'Update Venmo information' : 'Add Venmo information';
   huntingtonBankButton.textContent = currentUser?.bank === 'huntington' ? 'Huntington selected' : 'Huntington';
@@ -2352,7 +2332,6 @@ function setDeveloperAccess(user) {
     settingsMenu.hidden = true;
     document.body.classList.remove('settings-open');
   }
-  updateNotificationButton();
   updatePaymentInfoButtons();
 }
 
@@ -2566,14 +2545,22 @@ logoutButton.addEventListener('click', async () => {
 async function initApp() {
   const sessionAtStart = getSessionToken();
   try {
-    const response = await apiFetch('/api/auth/me');
-    if (!response.ok) {
-      if (getSessionToken() === sessionAtStart) showAuthScreen();
+    if (!sessionAtStart) {
+      showAuthScreen();
       return;
     }
+    const response = await apiFetch('/api/state?includeUser=true');
+    if (!response.ok) throw new Error('Could not load your session');
     const payload = await response.json();
-    showApp(payload.user);
-    await initState();
+    let user = payload.user;
+    if (!user) {
+      const sessionResponse = await apiFetch('/api/auth/me');
+      if (!sessionResponse.ok) throw new Error('Could not verify your session');
+      ({ user } = await sessionResponse.json());
+    }
+    if (getSessionToken() !== sessionAtStart) return;
+    showApp(user);
+    await initState(payload);
   } catch (error) {
     if (getSessionToken() === sessionAtStart) showAuthScreen();
   }

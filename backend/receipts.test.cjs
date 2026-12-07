@@ -27,7 +27,7 @@ function setup() {
     initial, data: () => saved, writes: () => writes, fail: () => { failWrite = true; },
     async call(route, { body = {}, id, userId = 'me' } = {}) {
       const result = { status: 200 };
-      await handlers[route]({ body, params: { id }, userId }, {
+      await handlers[route]({ body, params: { id }, userId, authenticatedData: structuredClone(saved) }, {
         status(status) { result.status = status; return this; },
         json(body) { result.body = body; }, end() {},
       });
