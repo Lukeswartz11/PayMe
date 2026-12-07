@@ -23,6 +23,7 @@ const maxAccounts = 6;
 let firebaseAccessToken = null;
 let firebaseAccessTokenExpiresAt = 0;
 const authAttempts = new Map();
+let verifiedDeveloperPassword;
 
 function getFirebaseServiceAccount() {
   if (!firebaseDbUrl) return null;
@@ -100,7 +101,7 @@ app.use((req, res, next) => {
   if (req.path.startsWith('/api/')) res.set('Cache-Control', 'no-store, private, max-age=0');
   next();
 });
-app.use(cors({ origin(origin, callback) { callback(null, !origin || allowedOrigins.has(origin)); }, credentials: false, allowedHeaders: ['Content-Type', 'Authorization'] }));
+app.use(cors({ origin(origin, callback) { callback(null, !origin || allowedOrigins.has(origin)); }, credentials: false, allowedHeaders: ['Content-Type', 'Authorization'], maxAge: 600 }));
 app.use(express.json({ limit: '3mb' }));
 app.get('/exceljs.min.js', (req, res) => {
   res.type('application/javascript').sendFile(path.resolve(__dirname, 'node_modules/exceljs/dist/exceljs.min.js'));
@@ -225,12 +226,16 @@ function prepareHousehold(data) {
       changed = true;
     }
   }
-  if (developerUser && developerAccountPassword && !validPassword(developerAccountPassword, developerUser)) {
-    const { salt, hash } = hashPassword(developerAccountPassword);
-    developerUser.salt = salt;
-    developerUser.passwordHash = hash;
-    developerUser.authSessions = [];
-    changed = true;
+  if (developerUser && developerAccountPassword &&
+      (!verifiedDeveloperPassword || verifiedDeveloperPassword.salt !== developerUser.salt || verifiedDeveloperPassword.hash !== developerUser.passwordHash)) {
+    if (!validPassword(developerAccountPassword, developerUser)) {
+      const { salt, hash } = hashPassword(developerAccountPassword);
+      developerUser.salt = salt;
+      developerUser.passwordHash = hash;
+      developerUser.authSessions = [];
+      changed = true;
+    }
+    verifiedDeveloperPassword = { salt: developerUser.salt, hash: developerUser.passwordHash };
   }
   if ((developerUser || developerAccountPassword) && !data.people.some((person) => person.toLowerCase() === developerAccountName.toLowerCase())) {
     data.people.push(developerAccountName);
@@ -543,15 +548,20 @@ app.put('/api/auth/password', requireAuth, authRateLimit, async (req, res) => {
   }
 });
 
+function receiptMetadata({ image, ...metadata }) {
+  return metadata;
+}
+
 app.get('/api/state', requireAuth, (req, res) => {
   try {
     const data = req.authenticatedData;
+    const receipts = data.personalReceipts.filter((receipt) => receipt.ownerId === req.userId);
     res.json({
       people: data.people,
       expenses: data.expenses,
       settlements: data.settlements,
       budgetExpenses: data.budgetExpenses.filter((expense) => expense.ownerId === req.userId),
-      personalReceipts: data.personalReceipts.filter((receipt) => receipt.ownerId === req.userId),
+      personalReceipts: req.query.receiptImages === 'false' ? receipts.map(receiptMetadata) : receipts,
       ...(req.query.includeUser === 'true' && { user: publicUser(data.users.find((user) => user.id === req.userId)) }),
     });
   } catch (error) {
@@ -615,6 +625,12 @@ app.put('/api/auth/budget-settings', requireAuth, async (req, res) => {
     const conflict = error.message === 'Data changed on another device. Refresh and try again.';
     res.status(conflict ? 409 : 500).json({ error: conflict ? error.message : 'Could not save graph settings.' });
   }
+});
+
+app.get('/api/personal-receipts/:id/image', requireAuth, (req, res) => {
+  const receipt = req.authenticatedData.personalReceipts.find((item) => item.id === req.params.id && item.ownerId === req.userId);
+  if (!receipt?.image) return res.status(404).json({ error: 'Receipt photo not found.' });
+  res.json({ image: receipt.image });
 });
 
 app.post('/api/personal-receipts', requireAuth, async (req, res) => {

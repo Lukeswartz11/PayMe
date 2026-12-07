@@ -5,6 +5,7 @@ let state = { people: [], expenses: [], settlements: [], budgetExpenses: [], per
 const STORAGE_KEY = 'payme-local-state';
 const API_BASE = window.location.hostname === 'localhost' ? 'http://localhost:3000' : 'https://payme-9w80.onrender.com';
 const SYNC_INTERVAL_MS = 4000;
+const STATE_PATH = '/api/state?receiptImages=false';
 const LOG_PREVIEW_COUNT = 2;
 const SESSION_KEY = 'payme-session-token';
 const syncStatusEl = document.getElementById('sync-status');
@@ -100,6 +101,7 @@ function loadLocalState() {
 }
 
 function saveLocalState() {
+  ledgerRevision += 1;
   try {
     localStorage.removeItem(getStorageKey());
   } catch (error) {
@@ -140,7 +142,7 @@ function apiFetch(path, options = {}) {
 async function loadState() {
   const localState = loadLocalState();
   try {
-    const response = await apiFetch('/api/state');
+    const response = await apiFetch(STATE_PATH);
     if (!response.ok) throw new Error('Failed to load state');
     const data = await response.json();
     const loaded = {
@@ -158,6 +160,8 @@ async function loadState() {
 }
 
 let syncTimer = null;
+let syncRequest = null;
+let ledgerRevision = 0;
 let lastSyncSignature = '';
 
 function normalizeState(data) {
@@ -180,27 +184,38 @@ function getStateSignature(nextState) {
   });
 }
 
-async function syncStateFromServer() {
+async function refreshLedger(session, revision) {
   try {
-    const response = await apiFetch('/api/state');
+    const response = await apiFetch(STATE_PATH);
+    if (getSessionToken() !== session) return;
     if (response.status === 401) return showAuthScreen();
     if (!response.ok) throw new Error('Could not refresh state');
     const data = await response.json();
+    if (getSessionToken() !== session || ledgerRevision !== revision) return;
     const nextState = normalizeState(data);
     const nextSignature = getStateSignature(nextState);
 
     if (nextSignature !== lastSyncSignature) {
       state = nextState;
       lastSyncSignature = nextSignature;
-      saveLocalState();
       renderAll();
     }
 
     updateSyncStatus('Live sync active');
   } catch (error) {
+    if (getSessionToken() !== session) return;
     console.warn('Background sync failed, keeping the current view.', error);
-    updateSyncStatus('Sync offline — using local view', true);
+    updateSyncStatus('Sync offline', true);
   }
+}
+
+function syncStateFromServer() {
+  const session = getSessionToken();
+  if (!session || document.visibilityState === 'hidden') return;
+  if (!syncRequest) {
+    syncRequest = refreshLedger(session, ledgerRevision).finally(() => { syncRequest = null; });
+  }
+  return syncRequest;
 }
 
 function updateSyncStatus(message, isError = false) {
@@ -214,23 +229,19 @@ function startLiveSync() {
 
   updateSyncStatus('Syncing with shared ledger…');
 
-  syncTimer = setInterval(() => {
-    syncStateFromServer();
-  }, SYNC_INTERVAL_MS);
-
-  document.addEventListener('visibilitychange', () => {
-    if (document.visibilityState === 'visible') {
-      syncStateFromServer();
-    }
-  });
-
-  window.addEventListener('focus', () => {
-    syncStateFromServer();
-  });
+  syncTimer = setInterval(syncStateFromServer, SYNC_INTERVAL_MS);
 }
+
+document.addEventListener('visibilitychange', () => {
+  if (syncTimer) syncStateFromServer();
+});
+window.addEventListener('focus', () => {
+  if (syncTimer) syncStateFromServer();
+});
 
 async function initState(initialState) {
   state = initialState === undefined ? await loadState() : normalizeState(initialState);
+  ledgerRevision += 1;
   lastSyncSignature = getStateSignature(state);
   renderAll();
   startLiveSync();
@@ -403,6 +414,7 @@ const budgetGraphSelection = document.getElementById('budget-graph-selection');
 const personalReceiptViewer = document.getElementById('personal-receipt-viewer');
 const personalReceiptViewerTitle = document.getElementById('personal-receipt-viewer-title');
 const personalReceiptViewerImage = document.getElementById('personal-receipt-viewer-image');
+const personalReceiptViewerStatus = document.getElementById('personal-receipt-viewer-status');
 const personalReceiptViewerClose = document.getElementById('personal-receipt-viewer-close');
 
 const logPaymentList = document.getElementById('log-payment-list');
@@ -928,6 +940,16 @@ async function receiptImageData(file) {
   });
 }
 
+async function loadReceiptImage(receipt) {
+  if (receipt.image) return receipt.image;
+  const response = await apiFetch(`/api/personal-receipts/${encodeURIComponent(receipt.id)}/image`);
+  if (!response.ok) throw new Error('Could not load receipt photo.');
+  const { image } = await response.json();
+  return image;
+}
+
+let receiptPreviewRequest = 0;
+
 function renderPersonalReceipts() {
   const receipts = [...state.personalReceipts].sort((a, b) => String(b.createdAt || '').localeCompare(String(a.createdAt || '')));
   personalReceiptList.innerHTML = '';
@@ -956,11 +978,26 @@ function renderPersonalReceipts() {
     view.type = 'button';
     view.className = 'personal-receipt-view';
     view.textContent = 'View photo';
-    view.addEventListener('click', () => {
+    view.addEventListener('click', async () => {
+      const request = ++receiptPreviewRequest;
+      const session = getSessionToken();
       personalReceiptViewerTitle.textContent = receipt.store;
-      personalReceiptViewerImage.src = receipt.image;
+      personalReceiptViewerImage.removeAttribute('src');
       personalReceiptViewerImage.alt = `Receipt from ${receipt.store}`;
+      personalReceiptViewerImage.hidden = true;
+      personalReceiptViewerStatus.textContent = 'Loading photo...';
       personalReceiptViewer.showModal();
+      try {
+        const image = await loadReceiptImage(receipt);
+        if (request !== receiptPreviewRequest || !personalReceiptViewer.open || getSessionToken() !== session) return;
+        personalReceiptViewerImage.src = image;
+        personalReceiptViewerImage.hidden = false;
+        personalReceiptViewerStatus.textContent = '';
+      } catch (error) {
+        if (request === receiptPreviewRequest && personalReceiptViewer.open && getSessionToken() === session) {
+          personalReceiptViewerStatus.textContent = error.message || 'Could not load receipt photo.';
+        }
+      }
     });
     const actions = document.createElement('div');
     actions.className = 'personal-receipt-actions';
@@ -972,6 +1009,9 @@ function renderPersonalReceipts() {
 }
 
 personalReceiptViewerClose.addEventListener('click', () => personalReceiptViewer.close());
+personalReceiptViewer.addEventListener('close', () => {
+  if (!personalReceiptViewer.open) personalReceiptViewerImage.removeAttribute('src');
+});
 personalReceiptViewer.addEventListener('click', (event) => { if (event.target === personalReceiptViewer) personalReceiptViewer.close(); });
 let selectedBudgetMonth = null;
 const openLogMonths = {
@@ -2223,9 +2263,21 @@ async function exportToExcel() {
   const receiptSheet = workbook.addWorksheet('Receipt Images');
   receiptSheet.columns = Array.from({ length: 15 }, () => ({ width: 11 }));
   addExcelTitle(receiptSheet, 'SAVED RECEIPTS', 'Original receipt images from your personal expense log.', 'O', 'FF4D5968');
-  if (!state.personalReceipts.length) receiptSheet.getCell('A4').value = 'No receipt images have been saved yet.';
-  for (let index = 0; index < state.personalReceipts.length; index += 1) {
-    const receipt = state.personalReceipts[index];
+  const receipts = state.personalReceipts;
+  let receiptImages = new Map();
+  if (!receipts.length) receiptSheet.getCell('A4').value = 'No receipt images have been saved yet.';
+  if (receipts.some((receipt) => !receipt.image)) {
+    try {
+      const response = await apiFetch('/api/state');
+      if (!response.ok) throw new Error('Could not download receipt photos.');
+      const { personalReceipts } = await response.json();
+      receiptImages = new Map(personalReceipts.map((receipt) => [receipt.id, receipt.image]));
+    } catch (error) {
+      console.warn('Could not download receipt photos for export.', error);
+    }
+  }
+  for (let index = 0; index < receipts.length; index += 1) {
+    const receipt = receipts[index];
     const column = index % 2 ? 9 : 1;
     const row = 4 + Math.floor(index / 2) * 34;
     receiptSheet.getCell(row, column).value = receipt.store || 'Receipt';
@@ -2240,7 +2292,9 @@ async function exportToExcel() {
     receiptSheet.getCell(row + 1, column).fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFF1F2F3' } };
     receiptSheet.getCell(row + 1, column).alignment = { vertical: 'middle', indent: 1 };
     try {
-      const image = await receiptImageForExcel(receipt.image);
+      const source = receipt.image || receiptImages.get(receipt.id);
+      if (!source) throw new Error('Receipt photo is unavailable.');
+      const image = await receiptImageForExcel(source);
       const maximumWidth = 470;
       const maximumHeight = 570;
       const scale = Math.min(maximumWidth / image.width, maximumHeight / image.height, 1);
@@ -2484,6 +2538,7 @@ function setAuthMode(nextMode) {
 function showAuthScreen() {
   if (syncTimer) clearInterval(syncTimer);
   syncTimer = null;
+  if (personalReceiptViewer.open) personalReceiptViewer.close();
   clearSessionToken();
   localStorage.removeItem(getStorageKey());
   setDeveloperAccess(null);
@@ -2549,7 +2604,7 @@ async function initApp() {
       showAuthScreen();
       return;
     }
-    const response = await apiFetch('/api/state?includeUser=true');
+    const response = await apiFetch(`${STATE_PATH}&includeUser=true`);
     if (!response.ok) throw new Error('Could not load your session');
     const payload = await response.json();
     let user = payload.user;
