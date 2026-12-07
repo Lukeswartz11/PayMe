@@ -98,7 +98,8 @@ test('failed camera decoding keeps the form and photo; retry saves both without 
     budgetCategory: { value: 'fuel' }, budgetDescription: { value: 'Receipt' }, budgetAmount: { value: '20' }, budgetDate: { value: '2026-09-16' },
     budgetReceiptImage: { files: [photo], value: 'camera.jpg' }, budgetReceiptStatus: {},
     BUDGET_CATEGORIES: ['fuel'], uid: () => 'new-id', state: { budgetExpenses: [], personalReceipts: [] },
-    receiptImageData: async (file) => { assert.equal(file, photo); if (fail) throw new Error('Cannot decode camera photo'); return body.receiptImage; },
+    invalidateBudgetReceiptScan() {}, clearBudgetReceiptScan() {},
+    prepareBudgetReceipt: async (file) => { assert.equal(file, photo); if (fail) throw new Error('Cannot decode camera photo'); return body.receiptImage; },
     createBudgetExpense: async (expense) => { calls++; assert.equal(expense.receiptImage, body.receiptImage); return { id: expense.id, receipt: { id: 'photo', expenseId: expense.id } }; },
     saveLocalState() {}, autofillBudgetDescription() {}, currentEasternDate: () => '2026-09-16', renderBudget() {},
   };

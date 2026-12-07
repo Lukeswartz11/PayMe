@@ -625,6 +625,22 @@ input:focus-visible, select:focus-visible, button:focus-visible {
 .expense-form .btn-wide { grid-column: 1 / -1; margin-top: 0.4rem; }
 .expense-form.budget-form { min-width: 0; grid-template-columns: repeat(2, minmax(0, 1fr)); }
 .expense-form.budget-form > .field { min-width: 0; width: 100%; max-width: none; grid-column: auto; }
+.expense-form.budget-form > .budget-receipt-field { grid-column: 1 / -1; }
+.budget-receipt-field input[type="file"] {
+  width: 100%;
+  max-width: 100%;
+  cursor: pointer;
+}
+.budget-receipt-field input::file-selector-button {
+  border: 0;
+  border-radius: 6px;
+  margin-right: 0.6rem;
+  padding: 0.55rem 0.75rem;
+  background: var(--stamp-red-ink);
+  color: white;
+  font: inherit;
+  cursor: pointer;
+}
 .budget-form .budget-date-field input { width: 100%; min-width: 0; max-width: 100%; }
 .payment-form .btn-wide { grid-column: 1 / -1; margin-top: 0.4rem; }
 

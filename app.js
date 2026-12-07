@@ -1085,8 +1085,9 @@ function autofillBudgetDescription() {
   const nextAutofill = budgetCategory.value === 'groceries'
     ? 'Groceries'
     : budgetCategory.value === 'rent' ? 'Rent' : '';
-  if (nextAutofill) budgetDescription.value = nextAutofill;
-  else if (budgetDescription.value === previousAutofill) budgetDescription.value = '';
+  if (!budgetDescription.value || budgetDescription.value === previousAutofill) {
+    budgetDescription.value = nextAutofill;
+  }
   budgetDescription.dataset.autofill = nextAutofill;
 }
 
@@ -1119,6 +1120,69 @@ function renderBudgetBreakdown(month, totals) {
   budgetBreakdown.appendChild(categoryList);
 }
 
+let preparedBudgetReceipt;
+let receiptScanVersion = 0;
+let scannedMerchant;
+let scannedAmount;
+
+function invalidateBudgetReceiptScan() {
+  receiptScanVersion += 1;
+}
+
+function clearBudgetReceiptScan() {
+  preparedBudgetReceipt = scannedMerchant = scannedAmount = null;
+}
+
+function prepareBudgetReceipt(file) {
+  if (preparedBudgetReceipt?.file === file) return preparedBudgetReceipt.promise;
+  const promise = receiptImageData(file).catch((error) => {
+    if (preparedBudgetReceipt?.file === file) preparedBudgetReceipt = null;
+    throw error;
+  });
+  preparedBudgetReceipt = { file, promise };
+  return promise;
+}
+
+budgetReceiptImage.addEventListener('change', async () => {
+  const scanVersion = ++receiptScanVersion;
+  const session = getSessionToken();
+  const file = budgetReceiptImage.files?.[0];
+  if (budgetDescription.value === scannedMerchant) {
+    budgetDescription.value = '';
+    autofillBudgetDescription();
+  }
+  if (budgetAmount.value === scannedAmount) budgetAmount.value = '';
+  scannedMerchant = scannedAmount = null;
+  preparedBudgetReceipt = null;
+  budgetReceiptStatus.textContent = '';
+  if (!file) return;
+  const stillCurrent = () => scanVersion === receiptScanVersion && session === getSessionToken() && !budgetSaveInProgress;
+  budgetReceiptStatus.textContent = 'Reading merchant and total...';
+  try {
+    const image = await prepareBudgetReceipt(file);
+    if (!stillCurrent()) return;
+    const response = await apiFetch('/api/personal-receipts/scan', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ image }),
+    });
+    const result = response.headers.get('content-type')?.includes('application/json') ? await response.json() : {};
+    if (!stillCurrent()) return;
+    if (!response.ok) throw new Error(result.error || 'Scan unavailable. Enter the details to save this photo.');
+    if (result.merchant && (!budgetDescription.value || budgetDescription.value === budgetDescription.dataset.autofill)) {
+      budgetDescription.value = scannedMerchant = result.merchant;
+    }
+    if (result.amount && !budgetAmount.value) {
+      budgetAmount.value = scannedAmount = result.amount.toFixed(2);
+    }
+    budgetReceiptStatus.textContent = result.merchant || result.amount
+      ? 'Review the merchant and total, then save.'
+      : 'Could not read the merchant or total. Enter the details to save this photo.';
+  } catch (error) {
+    if (stillCurrent()) budgetReceiptStatus.textContent = error.message || 'Scan unavailable. Enter the details manually.';
+  }
+});
+
 let budgetSaveInProgress = false;
 let pendingBudgetExpenseId = null;
 budgetForm.addEventListener('submit', async (event) => {
@@ -1133,6 +1197,7 @@ budgetForm.addEventListener('submit', async (event) => {
   };
   if (!BUDGET_CATEGORIES.includes(expense.category) || !expense.desc || !Number.isFinite(expense.amount) || expense.amount <= 0 || !expense.date) return;
   budgetSaveInProgress = true;
+  invalidateBudgetReceiptScan();
   pendingBudgetExpenseId = expense.id;
   const submitButton = budgetForm.querySelector('[type="submit"]');
   if (submitButton) submitButton.disabled = true;
@@ -1140,7 +1205,7 @@ budgetForm.addEventListener('submit', async (event) => {
     const receiptFile = budgetReceiptImage.files?.[0];
     if (receiptFile) {
       budgetReceiptStatus.textContent = 'Processing receipt photo...';
-      expense.receiptImage = await receiptImageData(receiptFile);
+      expense.receiptImage = await prepareBudgetReceipt(receiptFile);
     }
     budgetReceiptStatus.textContent = receiptFile ? 'Saving expense and receipt...' : 'Saving expense...';
     const { receipt, ...savedExpense } = await createBudgetExpense(expense);
@@ -1154,6 +1219,7 @@ budgetForm.addEventListener('submit', async (event) => {
     budgetAmount.value = '';
     budgetDate.value = currentEasternDate();
     budgetReceiptImage.value = '';
+    clearBudgetReceiptScan();
     renderBudget();
   } catch (error) {
     budgetReceiptStatus.textContent = error.message || 'Could not save the expense and receipt. Please try again.';

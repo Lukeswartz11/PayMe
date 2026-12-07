@@ -4,6 +4,7 @@ import fs from 'fs/promises';
 import path from 'path';
 import crypto from 'crypto';
 import { fileURLToPath } from 'url';
+import { receiptScanImage, scanReceipt } from './receipt-scan.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const app = express();
@@ -624,6 +625,21 @@ app.put('/api/auth/budget-settings', requireAuth, async (req, res) => {
     console.error('PUT /api/auth/budget-settings error:', error);
     const conflict = error.message === 'Data changed on another device. Refresh and try again.';
     res.status(conflict ? 409 : 500).json({ error: conflict ? error.message : 'Could not save graph settings.' });
+  }
+});
+
+let receiptScanInProgress = false;
+app.post('/api/personal-receipts/scan', requireAuth, async (req, res) => {
+  const image = receiptScanImage(req.body?.image);
+  if (!image) return res.status(400).json({ error: 'Could not read this photo. Try taking it again or enter the details manually.' });
+  if (receiptScanInProgress) return res.status(429).json({ error: 'Another receipt is being scanned. Enter the details manually or try again shortly.' });
+  receiptScanInProgress = true;
+  try {
+    res.json(await scanReceipt(image));
+  } catch {
+    res.status(422).json({ error: 'Could not scan the receipt. You can still enter the details and save the photo.' });
+  } finally {
+    receiptScanInProgress = false;
   }
 });
 
