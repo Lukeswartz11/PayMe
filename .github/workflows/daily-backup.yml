@@ -10,10 +10,13 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Back up Firebase ledger
-        if: ${{ secrets.BACKUP_CRON_SECRET != '' }}
         env:
           BACKUP_SECRET: ${{ secrets.BACKUP_CRON_SECRET }}
         run: |
+          if [ -z "$BACKUP_SECRET" ]; then
+            echo "::error::Set the BACKUP_CRON_SECRET repository secret to enable backups."
+            exit 1
+          fi
           curl --fail --silent --show-error \
             -X POST "https://payme-9w80.onrender.com/api/backups/run" \
             -H "x-backup-secret: $BACKUP_SECRET"
