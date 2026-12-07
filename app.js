@@ -2327,6 +2327,9 @@ function ensureExcelLibrary() {
     script.onload = () => window.ExcelJS ? resolve() : reject(new Error('Excel library did not initialize.'));
     script.onerror = () => reject(new Error('Could not load the Excel export library.'));
     document.head.appendChild(script);
+  }).catch((error) => {
+    excelLibraryPromise = null;
+    throw error;
   });
   return excelLibraryPromise;
 }

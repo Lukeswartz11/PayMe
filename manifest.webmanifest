@@ -1,13 +1,13 @@
 {
   "name": "Pay Up",
   "short_name": "Pay Up",
-  "start_url": "/",
+  "start_url": "./",
   "display": "standalone",
   "background_color": "#f5eedb",
   "theme_color": "#a7271a",
   "icons": [
     {
-      "src": "/Brutus_Front.png",
+      "src": "./Brutus_Front.png",
       "sizes": "any",
       "type": "image/png",
       "purpose": "any"
