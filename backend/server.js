@@ -309,7 +309,7 @@ async function requireDeveloper(request, response, next) {
 
 async function writeData(data) {
   if (firebaseDbUrl) {
-    const response = await firebaseFetch('/state.json', {
+    const response = await firebaseFetch('/state.json?print=silent', {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json', 'if-match': data.__firebaseEtag || '*' },
       body: JSON.stringify(data),
@@ -549,11 +549,61 @@ app.put('/api/auth/password', requireAuth, authRateLimit, async (req, res) => {
   }
 });
 
-function receiptMetadata({ image, ...metadata }) {
+function receiptMetadata({ image, imageKey, ...metadata }) {
   return metadata;
 }
 
-app.get('/api/state', requireAuth, (req, res) => {
+function receiptImageKey(receipt, image) {
+  const digest = crypto.createHash('sha256').update(image).digest('hex');
+  return `${receipt.id}-${digest}`;
+}
+
+async function storeReceiptImage(receipt, image) {
+  if (!firebaseDbUrl) return { ...receipt, image };
+  const imageKey = receiptImageKey(receipt, image);
+  const response = await firebaseFetch(`/receiptImages/${imageKey}.json?print=silent`, {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(image),
+  });
+  if (!response.ok) throw new Error(`Receipt image write failed: ${response.status}`);
+  return { ...receipt, imageKey };
+}
+
+async function readReceiptImage(receipt) {
+  if (receipt.image) return receipt.image;
+  if (!receipt.imageKey || !firebaseDbUrl) return null;
+  const response = await firebaseFetch(`/receiptImages/${encodeURIComponent(receipt.imageKey)}.json`);
+  if (!response.ok) throw new Error(`Receipt image read failed: ${response.status}`);
+  const image = await response.json();
+  if (typeof image !== 'string') throw new Error('Stored receipt image is missing.');
+  return image;
+}
+
+async function receiptsWithImages(receipts) {
+  const result = [];
+  for (let offset = 0; offset < receipts.length; offset += 4) {
+    const batch = await Promise.all(receipts.slice(offset, offset + 4).map(async (receipt) => {
+      const image = await readReceiptImage(receipt);
+      return image ? { ...receiptMetadata(receipt), image } : receiptMetadata(receipt);
+    }));
+    result.push(...batch);
+  }
+  return result;
+}
+
+async function removeReceiptImages(receipts) {
+  await Promise.all(receipts.filter((receipt) => receipt.imageKey).map(async ({ imageKey }) => {
+    try {
+      const response = await firebaseFetch(`/receiptImages/${encodeURIComponent(imageKey)}.json`, { method: 'DELETE' });
+      if (!response.ok) throw new Error(`Receipt image deletion failed: ${response.status}`);
+    } catch (error) {
+      console.error('Could not remove detached receipt image:', error);
+    }
+  }));
+}
+
+app.get('/api/state', requireAuth, async (req, res) => {
   try {
     const data = req.authenticatedData;
     const receipts = data.personalReceipts.filter((receipt) => receipt.ownerId === req.userId);
@@ -562,7 +612,7 @@ app.get('/api/state', requireAuth, (req, res) => {
       expenses: data.expenses,
       settlements: data.settlements,
       budgetExpenses: data.budgetExpenses.filter((expense) => expense.ownerId === req.userId),
-      personalReceipts: req.query.receiptImages === 'false' ? receipts.map(receiptMetadata) : receipts,
+      personalReceipts: req.query.receiptImages === 'false' ? receipts.map(receiptMetadata) : await receiptsWithImages(receipts),
       ...(req.query.includeUser === 'true' && { user: publicUser(data.users.find((user) => user.id === req.userId)) }),
     });
   } catch (error) {
@@ -576,14 +626,15 @@ app.post('/api/backups/run', async (req, res) => {
   if (!firebaseDbUrl) return res.status(503).json({ error: 'Firebase storage is required for backups.' });
   try {
     const data = await readData();
+    const backup = { ...data, personalReceipts: await receiptsWithImages(data.personalReceipts) };
     const backupId = new Date().toISOString().replace(/[:.]/g, '-');
-    const response = await firebaseFetch(`/backups/${backupId}.json`, {
+    const response = await firebaseFetch(`/backups/${backupId}.json?print=silent`, {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(data),
+      body: JSON.stringify(backup),
     });
     if (!response.ok) throw new Error(`Firebase backup failed: ${response.status}`);
-    const backupsResponse = await firebaseFetch('/backups.json');
+    const backupsResponse = await firebaseFetch('/backups.json?shallow=true');
     const backups = backupsResponse.ok ? await backupsResponse.json() : {};
     const expiredBackupIds = Object.keys(backups || {}).sort().slice(0, -30);
     await Promise.all(expiredBackupIds.map((id) => firebaseFetch(`/backups/${id}.json`, { method: 'DELETE' })));
@@ -643,10 +694,17 @@ app.post('/api/personal-receipts/scan', requireAuth, async (req, res) => {
   }
 });
 
-app.get('/api/personal-receipts/:id/image', requireAuth, (req, res) => {
+app.get('/api/personal-receipts/:id/image', requireAuth, async (req, res) => {
   const receipt = req.authenticatedData.personalReceipts.find((item) => item.id === req.params.id && item.ownerId === req.userId);
-  if (!receipt?.image) return res.status(404).json({ error: 'Receipt photo not found.' });
-  res.json({ image: receipt.image });
+  if (!receipt) return res.status(404).json({ error: 'Receipt photo not found.' });
+  try {
+    const image = await readReceiptImage(receipt);
+    if (!image) return res.status(404).json({ error: 'Receipt photo not found.' });
+    res.json({ image });
+  } catch (error) {
+    console.error('Could not read receipt photo:', error);
+    res.status(500).json({ error: 'Could not load receipt photo.' });
+  }
 });
 
 app.post('/api/personal-receipts', requireAuth, async (req, res) => {
@@ -658,10 +716,10 @@ app.post('/api/personal-receipts', requireAuth, async (req, res) => {
     if (!user) return res.status(401).json({ error: 'Account no longer exists.' });
     if (!store || store.length > 60) return res.status(400).json({ error: 'Enter a store name up to 60 characters.' });
     if (!/^data:image\/(jpeg|png|webp);base64,/.test(image) || image.length > 2_500_000) return res.status(400).json({ error: 'Upload a readable JPEG, PNG, or WebP receipt under 1.8 MB.' });
-    const receipt = { id: crypto.randomUUID(), ownerId: user.id, store, image, createdAt: new Date().toISOString() };
+    const receipt = await storeReceiptImage({ id: crypto.randomUUID(), ownerId: user.id, store, createdAt: new Date().toISOString() }, image);
     data.personalReceipts.unshift(receipt);
     await writeData(data);
-    res.status(201).json(receipt);
+    res.status(201).json({ ...receiptMetadata(receipt), image });
   } catch (error) {
     console.error('POST /api/personal-receipts error:', error);
     res.status(500).json({ error: 'Could not save receipt photo.' });
@@ -673,9 +731,11 @@ app.delete('/api/personal-receipts/:id', requireAuth, async (req, res) => {
     const data = await readData();
     const receipt = data.personalReceipts.find((candidate) => candidate.id === req.params.id && candidate.ownerId === req.userId);
     if (!receipt) return res.status(404).json({ error: 'Receipt photo not found.' });
-    data.personalReceipts = data.personalReceipts.filter((candidate) => candidate !== receipt && !(receipt.expenseId && candidate.expenseId === receipt.expenseId && candidate.ownerId === req.userId));
+    const removedReceipts = new Set(data.personalReceipts.filter((candidate) => candidate === receipt || (receipt.expenseId && candidate.expenseId === receipt.expenseId && candidate.ownerId === req.userId)));
+    data.personalReceipts = data.personalReceipts.filter((candidate) => !removedReceipts.has(candidate));
     if (receipt.expenseId) data.budgetExpenses = data.budgetExpenses.filter((expense) => !(expense.id === receipt.expenseId && expense.ownerId === req.userId));
     await writeData(data);
+    await removeReceiptImages([...removedReceipts]);
     res.status(204).end();
   } catch (error) {
     console.error('DELETE /api/personal-receipts error:', error);
@@ -702,15 +762,18 @@ app.post('/api/budget-expenses', requireAuth, async (req, res) => {
     if (existing) {
       if (existing.ownerId !== user.id || existing.category !== category || existing.desc !== desc || existing.amount !== Math.round(amount * 100) / 100 || existing.date !== date) return res.status(409).json({ error: 'This expense ID is already in use. Refresh before submitting a different expense.' });
       const receipt = data.personalReceipts.find((item) => item.expenseId === existing.id && item.ownerId === user.id);
-      if (image !== undefined && (!receipt || receipt.image !== image)) return res.status(409).json({ error: 'This expense was already saved with different receipt details. Refresh to review it.' });
-      return res.json({ ...existing, receipt: receipt || null });
+      if (image !== undefined && (!receipt || (receipt.image !== image && receipt.imageKey !== receiptImageKey(receipt, image)))) return res.status(409).json({ error: 'This expense was already saved with different receipt details. Refresh to review it.' });
+      const [savedReceipt] = receipt ? await receiptsWithImages([receipt]) : [];
+      return res.json({ ...existing, receipt: savedReceipt || null });
     }
     const expense = { id: String(req.body.id), ownerId: user.id, category, desc, amount: Math.round(amount * 100) / 100, date, createdAt: new Date().toISOString() };
     data.budgetExpenses.unshift(expense);
-    const receipt = image === undefined ? null : { id: crypto.randomUUID(), ownerId: user.id, expenseId: expense.id, store: desc, image, createdAt: expense.createdAt };
+    const receipt = image === undefined ? null : await storeReceiptImage({
+      id: crypto.randomUUID(), ownerId: user.id, expenseId: expense.id, store: desc, createdAt: expense.createdAt,
+    }, image);
     if (receipt) data.personalReceipts.unshift(receipt);
     await writeData(data);
-    res.status(201).json({ ...expense, receipt });
+    res.status(201).json({ ...expense, receipt: receipt ? { ...receiptMetadata(receipt), image } : null });
   } catch (error) {
     console.error('POST /api/budget-expenses error:', error);
     const conflict = error.message === 'Data changed on another device. Refresh and try again.';
@@ -724,8 +787,10 @@ app.delete('/api/budget-expenses/:id', requireAuth, async (req, res) => {
     const expense = data.budgetExpenses.find((candidate) => candidate.id === req.params.id && candidate.ownerId === req.userId);
     if (!expense) return res.status(404).json({ error: 'Personal expense not found.' });
     data.budgetExpenses = data.budgetExpenses.filter((candidate) => candidate !== expense);
-    data.personalReceipts = data.personalReceipts.filter((receipt) => !(receipt.expenseId === expense.id && receipt.ownerId === req.userId));
+    const removedReceipts = new Set(data.personalReceipts.filter((receipt) => receipt.expenseId === expense.id && receipt.ownerId === req.userId));
+    data.personalReceipts = data.personalReceipts.filter((receipt) => !removedReceipts.has(receipt));
     await writeData(data);
+    await removeReceiptImages([...removedReceipts]);
     res.status(204).end();
   } catch (error) {
     console.error('DELETE /api/budget-expenses error:', error);

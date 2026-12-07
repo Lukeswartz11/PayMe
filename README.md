@@ -26,7 +26,7 @@ The daily GitHub Actions backup workflow stores up to 30 encrypted-in-transit sn
 
 ## Persistent ledger storage
 
-Render's local filesystem is temporary, so use Firebase Realtime Database for the shared ledger. In Firebase, create a Realtime Database and generate a service-account private key in **Project settings → Service accounts**. Add these Render environment variables:
+Render's local filesystem is temporary, so use Firebase Realtime Database for the shared ledger. New receipt photos are stored separately from the ledger records so routine reads and writes stay smaller. Older receipts remain readable, and scheduled snapshots include the photos so they can be restored with the ledger. In Firebase, create a Realtime Database and generate a service-account private key in **Project settings → Service accounts**. Add these Render environment variables:
 
 ```text
 FIREBASE_DATABASE_URL=https://<your-database>.firebaseio.com

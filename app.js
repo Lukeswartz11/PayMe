@@ -90,23 +90,8 @@ const DEFAULT_STATE = {
   personalReceipts: [],
 };
 
-function loadLocalState() {
-  try {
-    localStorage.removeItem(getStorageKey());
-    return null;
-  } catch (error) {
-    console.warn('Could not parse local state.', error);
-    return null;
-  }
-}
-
-function saveLocalState() {
+function noteLedgerMutation() {
   ledgerRevision += 1;
-  try {
-    localStorage.removeItem(getStorageKey());
-  } catch (error) {
-    console.warn('Could not save local state.', error);
-  }
 }
 
 function getStorageKey() {
@@ -140,22 +125,13 @@ function apiFetch(path, options = {}) {
 }
 
 async function loadState() {
-  const localState = loadLocalState();
   try {
     const response = await apiFetch(STATE_PATH);
     if (!response.ok) throw new Error('Failed to load state');
-    const data = await response.json();
-    const loaded = {
-      people: Array.isArray(data.people) ? data.people : DEFAULT_STATE.people,
-      expenses: Array.isArray(data.expenses) ? data.expenses : DEFAULT_STATE.expenses,
-      settlements: Array.isArray(data.settlements) ? data.settlements : DEFAULT_STATE.settlements,
-      budgetExpenses: Array.isArray(data.budgetExpenses) ? data.budgetExpenses : DEFAULT_STATE.budgetExpenses,
-      personalReceipts: Array.isArray(data.personalReceipts) ? data.personalReceipts : DEFAULT_STATE.personalReceipts,
-    };
-    return loaded;
-  } catch (e) {
-    console.warn('Could not load shared ledger state, using local fallback.', e);
-    return normalizeState(localState || DEFAULT_STATE);
+    return normalizeState(await response.json());
+  } catch (error) {
+    console.warn('Could not load shared ledger state.', error);
+    return normalizeState(DEFAULT_STATE);
   }
 }
 
@@ -248,18 +224,13 @@ async function initState(initialState) {
 }
 
 async function createExpense(expense) {
-  try {
-    const response = await apiFetch('/api/expenses', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(expense),
-    });
-    if (!response.ok) throw new Error('Could not create expense');
-    return await response.json();
-  } catch (error) {
-    console.warn('Expense backend unavailable, falling back to local state.', error);
-    return expense;
-  }
+  const response = await apiFetch('/api/expenses', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(expense),
+  });
+  if (!response.ok) throw new Error('Could not create expense');
+  return response.json();
 }
 
 async function createBudgetExpense(expense) {
@@ -285,13 +256,6 @@ async function saveBudgetGraphCategories(categories) {
   return payload.budgetGraphCategories;
 }
 
-async function createPersonalReceipt(receipt) {
-  const response = await apiFetch('/api/personal-receipts', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(receipt) });
-  const payload = await response.json();
-  if (!response.ok) throw new Error(payload.error || 'Could not save receipt photo.');
-  return payload;
-}
-
 async function deletePersonalReceiptById(id) {
   const response = await apiFetch(`/api/personal-receipts/${encodeURIComponent(id)}`, { method: 'DELETE' });
   if (!response.ok) throw new Error('Could not delete receipt photo.');
@@ -312,38 +276,22 @@ async function createSettlement(settlement) {
 }
 
 async function createPerson(name) {
-  try {
-    const response = await apiFetch('/api/people', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ name }),
-    });
-    if (!response.ok) throw new Error('Could not create person');
-    return await response.json();
-  } catch (error) {
-    console.warn('Person backend unavailable, falling back to local state.', error);
-    return { name };
-  }
+  const response = await apiFetch('/api/people', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ name }),
+  });
+  if (!response.ok) throw new Error('Could not create person');
 }
 
 async function deleteExpenseById(id) {
-  try {
-    const response = await apiFetch(`/api/expenses/${id}`, { method: 'DELETE' });
-    if (!response.ok) throw new Error('Could not delete expense');
-  } catch (error) {
-    console.warn('Expense delete backend unavailable, removing locally.', error);
-    saveLocalState();
-  }
+  const response = await apiFetch(`/api/expenses/${encodeURIComponent(id)}`, { method: 'DELETE' });
+  if (!response.ok) throw new Error('Could not delete expense');
 }
 
 async function deleteSettlementById(id) {
-  try {
-    const response = await apiFetch(`/api/settlements/${id}`, { method: 'DELETE' });
-    if (!response.ok) throw new Error('Could not delete payment');
-  } catch (error) {
-    console.warn('Payment delete backend unavailable, removing locally.', error);
-    saveLocalState();
-  }
+  const response = await apiFetch(`/api/settlements/${encodeURIComponent(id)}`, { method: 'DELETE' });
+  if (!response.ok) throw new Error('Could not delete payment');
 }
 
 async function deletePersonByName(name) {
@@ -600,8 +548,8 @@ roommateForm?.addEventListener('submit', async (e) => {
 
   try {
     await createPerson(name);
-    state.people.push(name);
-    saveLocalState();
+    if (!state.people.includes(name)) state.people.push(name);
+    noteLedgerMutation();
     roommateInput.value = '';
     renderAll();
   } catch (error) {
@@ -624,7 +572,7 @@ async function removeRoommate(name) {
   try {
     await deletePersonByName(name);
     state.people = state.people.filter((p) => p !== name);
-    saveLocalState();
+    noteLedgerMutation();
     renderAll();
   } catch (error) {
     console.error(error);
@@ -764,8 +712,10 @@ function showBillsAccountTransfer(transferCents) {
   billsTransferMenu.hidden = false;
 }
 
+let expenseSaveInProgress = false;
 expenseForm.addEventListener('submit', async (e) => {
   e.preventDefault();
+  if (expenseSaveInProgress) return;
   const category = categoryInput.value;
   const description = descriptionInput.value.trim();
   const amount = parseFloat(amountInput.value);
@@ -800,10 +750,13 @@ expenseForm.addEventListener('submit', async (e) => {
     month: category === 'other' ? today.slice(0, 7) : `${year}-${month}`,
   };
 
+  expenseSaveInProgress = true;
+  const submitButton = expenseForm.querySelector('[type="submit"]');
+  submitButton.disabled = true;
   try {
     const savedExpense = await createExpense(expense);
-    state.expenses.unshift(savedExpense);
-    saveLocalState();
+    if (!state.expenses.some((item) => item.id === savedExpense.id)) state.expenses.unshift(savedExpense);
+    noteLedgerMutation();
     if (category !== 'other' && currentUser?.isDeveloper && paidBy === currentUser.name) {
       const transferCents = billsAccountTransferCents(amount, splitAmong, currentUser.name);
       showBillsAccountTransfer(transferCents);
@@ -815,6 +768,9 @@ expenseForm.addEventListener('submit', async (e) => {
   } catch (error) {
     console.error(error);
     alert('Could not save expense. Please try again.');
+  } finally {
+    expenseSaveInProgress = false;
+    submitButton.disabled = false;
   }
 });
 
@@ -822,7 +778,7 @@ async function deleteExpense(id) {
   try {
     await deleteExpenseById(id);
     state.expenses = state.expenses.filter((x) => x.id !== id);
-    saveLocalState();
+    noteLedgerMutation();
     renderAll();
   } catch (error) {
     console.error(error);
@@ -970,7 +926,7 @@ function renderPersonalReceipts() {
         await deletePersonalReceiptById(receipt.id);
         state.personalReceipts = state.personalReceipts.filter((item) => item.id !== receipt.id && !(receipt.expenseId && item.expenseId === receipt.expenseId));
         if (receipt.expenseId) state.budgetExpenses = state.budgetExpenses.filter((expense) => expense.id !== receipt.expenseId);
-        saveLocalState();
+        noteLedgerMutation();
         renderBudget();
       } catch (error) { alert(error.message || 'Could not delete receipt photo.'); }
     });
@@ -1213,7 +1169,7 @@ budgetForm.addEventListener('submit', async (event) => {
     if (receipt) state.personalReceipts = [receipt, ...state.personalReceipts.filter((item) => item.id !== receipt.id)];
     pendingBudgetExpenseId = null;
     budgetReceiptStatus.textContent = receipt ? 'Expense and receipt saved.' : 'Expense saved.';
-    saveLocalState();
+    noteLedgerMutation();
     budgetDescription.value = '';
     autofillBudgetDescription();
     budgetAmount.value = '';
@@ -1234,7 +1190,7 @@ async function deleteBudgetExpense(id) {
     await deleteBudgetExpenseById(id);
     state.budgetExpenses = state.budgetExpenses.filter((expense) => expense.id !== id);
     state.personalReceipts = state.personalReceipts.filter((receipt) => receipt.expenseId !== id);
-    saveLocalState();
+    noteLedgerMutation();
     renderBudget();
   } catch (error) {
     alert(error.message || 'Could not delete personal expense.');
@@ -1244,6 +1200,7 @@ async function deleteBudgetExpense(id) {
 function renderBudget() {
   renderBudgetGraphSettings();
   renderPersonalReceipts();
+  const receiptExpenseIds = new Set(state.personalReceipts.map((receipt) => receipt.expenseId));
   const expenses = [...state.budgetExpenses].sort((a, b) => `${b.date || ''}${b.createdAt || ''}`.localeCompare(`${a.date || ''}${a.createdAt || ''}`));
   budgetSummaryList.innerHTML = '';
   budgetSummaryEmpty.style.display = expenses.length ? 'none' : 'block';
@@ -1256,7 +1213,7 @@ function renderBudget() {
     const deleteButton = document.createElement('button');
     deleteButton.type = 'button';
     deleteButton.className = 'log-delete-button';
-    const hasReceipt = state.personalReceipts.some((receipt) => receipt.expenseId === expense.id);
+    const hasReceipt = receiptExpenseIds.has(expense.id);
     deleteButton.textContent = hasReceipt ? 'Delete both' : 'Delete';
     deleteButton.setAttribute('aria-label', `Delete ${expense.desc}${hasReceipt ? ' and its receipt' : ''} from ${formatDate(expense.date)}`);
     deleteButton.addEventListener('click', () => deleteBudgetExpense(expense.id));
@@ -1457,7 +1414,7 @@ paymentForm.addEventListener('submit', async (event) => {
     if (!state.settlements.some((payment) => payment.id === savedSettlement.id)) {
       state.settlements.unshift(savedSettlement);
     }
-    saveLocalState();
+    noteLedgerMutation();
     paymentAmount.value = '';
     paymentDescription.value = '';
     renderAll();
@@ -1560,7 +1517,7 @@ async function deletePayment(id) {
   try {
     await deleteSettlementById(id);
     state.settlements = state.settlements.filter((payment) => payment.id !== id);
-    saveLocalState();
+    noteLedgerMutation();
     renderAll();
   } catch (error) {
     console.error(error);

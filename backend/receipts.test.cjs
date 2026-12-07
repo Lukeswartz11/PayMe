@@ -5,7 +5,7 @@ const vm = require('node:vm');
 const crypto = require('node:crypto');
 const source = fs.readFileSync(`${__dirname}/server.js`, 'utf8');
 
-function setup() {
+function setup({ firebase = false } = {}) {
   const initial = { users: [{ id: 'me' }, { id: 'other' }], budgetExpenses: [
     { id: 'legacy', ownerId: 'me', desc: 'Existing expense' },
     { id: 'private', ownerId: 'other' },
@@ -13,21 +13,45 @@ function setup() {
     { id: 'private-photo', ownerId: 'other', expenseId: 'private' }], settlements: [{ id: 'untouched' }] };
   let saved = structuredClone(initial), writes = 0, failWrite = false;
   const handlers = {};
+  const images = new Map();
+  const backups = new Map();
+  const firebasePaths = [];
+  const legacyImage = 'data:image/jpeg;base64,bGVnYWN5';
+  if (firebase) {
+    initial.personalReceipts[0].image = legacyImage;
+    saved = structuredClone(initial);
+  }
   const context = {
-    app: { post: (path, auth, fn) => { handlers[`POST ${path}`] = fn; }, delete: (path, auth, fn) => { handlers[`DELETE ${path}`] = fn; } },
+    app: { get: (path, auth, fn) => { handlers[`GET ${path}`] = fn; }, post: (path, auth, fn) => { handlers[`POST ${path}`] = fn || auth; }, delete: (path, auth, fn) => { handlers[`DELETE ${path}`] = fn; } },
     requireAuth() {}, crypto, console: { error() {} },
+    firebaseDbUrl: firebase ? 'mock-firebase' : '',
+    backupCronSecret: 'fixture-backup-secret',
+    firebaseFetch: async (path, { method = 'GET', body } = {}) => {
+      firebasePaths.push(path);
+      if (path === '/backups.json?shallow=true') return { ok: true, json: async () => Object.fromEntries([...backups.keys()].map((key) => [key, true])) };
+      const match = path.match(/^\/(receiptImages|backups)\/([^/]+)\.json(?:\?print=silent)?$/);
+      assert.ok(match, path);
+      const [, collection, key] = match;
+      const records = collection === 'receiptImages' ? images : backups;
+      if (method === 'PUT') records.set(key, JSON.parse(body));
+      if (method === 'DELETE') records.delete(key);
+      return { ok: true, json: async () => records.get(key) ?? null };
+    },
     readData: async () => structuredClone(saved),
     writeData: async (data) => { if (failWrite) throw new Error('Simulated write failure'); saved = structuredClone(data); writes++; },
   };
   vm.createContext(context);
   const start = source.indexOf("app.post('/api/personal-receipts'");
   const end = source.indexOf("app.post('/api/expenses'", start);
-  vm.runInContext(source.slice(start, end), context);
+  const helpersStart = source.indexOf('function receiptMetadata(');
+  const helpersEnd = source.indexOf("app.put('/api/auth/budget-settings'", helpersStart);
+  const imageStart = source.indexOf("app.get('/api/personal-receipts/:id/image'");
+  vm.runInContext(source.slice(helpersStart, helpersEnd) + source.slice(imageStart, end), context);
   return {
-    initial, data: () => saved, writes: () => writes, fail: () => { failWrite = true; },
-    async call(route, { body = {}, id, userId = 'me' } = {}) {
+    initial, images, backups, firebasePaths, legacyImage, data: () => saved, writes: () => writes, fail: () => { failWrite = true; },
+    async call(route, { body = {}, id, userId = 'me', query = {}, backupSecret } = {}) {
       const result = { status: 200 };
-      await handlers[route]({ body, params: { id }, userId, authenticatedData: structuredClone(saved) }, {
+      await handlers[route]({ body, params: { id }, userId, query, get: () => backupSecret, authenticatedData: structuredClone(saved) }, {
         status(status) { result.status = status; return this; },
         json(body) { result.body = body; }, end() {},
       });
@@ -101,7 +125,7 @@ test('failed camera decoding keeps the form and photo; retry saves both without 
     invalidateBudgetReceiptScan() {}, clearBudgetReceiptScan() {},
     prepareBudgetReceipt: async (file) => { assert.equal(file, photo); if (fail) throw new Error('Cannot decode camera photo'); return body.receiptImage; },
     createBudgetExpense: async (expense) => { calls++; assert.equal(expense.receiptImage, body.receiptImage); return { id: expense.id, receipt: { id: 'photo', expenseId: expense.id } }; },
-    saveLocalState() {}, autofillBudgetDescription() {}, currentEasternDate: () => '2026-09-16', renderBudget() {},
+    noteLedgerMutation() {}, autofillBudgetDescription() {}, currentEasternDate: () => '2026-09-16', renderBudget() {},
   };
   vm.createContext(context); vm.runInContext(appSource.slice(start, end), context);
   await submit({ preventDefault() {} });
@@ -117,4 +141,46 @@ test('failed camera decoding keeps the form and photo; retry saves both without 
   assert.equal(context.state.personalReceipts[0].expenseId, context.state.budgetExpenses[0].id);
   assert.equal(context.budgetReceiptImage.value, '');
   assert.equal(button.disabled, false);
+});
+
+test('Firebase saves new photos outside the ledger and keeps old photos readable and restorable', async () => {
+  const ledger = setup({ firebase: true });
+  const saved = await ledger.call('POST /api/budget-expenses', { body });
+  assert.equal(saved.status, 201);
+  const receiptId = saved.body.receipt.id;
+  assert.equal(saved.body.receipt.image, body.receiptImage);
+  assert.equal('imageKey' in saved.body.receipt, false);
+  const stored = ledger.data().personalReceipts[0];
+  assert.equal('image' in stored, false);
+  assert.equal(ledger.images.get(stored.imageKey), body.receiptImage);
+
+  const retry = await ledger.call('POST /api/budget-expenses', { body });
+  assert.equal(retry.status, 200);
+  assert.equal(retry.body.receipt.id, receiptId);
+  assert.equal(ledger.images.size, 1);
+  assert.equal((await ledger.call('POST /api/budget-expenses', { body: { ...body, receiptImage: 'data:image/jpeg;base64,YQ==' } })).status, 409);
+
+  const beforeMetadata = ledger.firebasePaths.length;
+  const metadata = await ledger.call('GET /api/state', { query: { receiptImages: 'false' } });
+  assert.equal(metadata.body.personalReceipts.length, 2);
+  assert.ok(metadata.body.personalReceipts.every((receipt) => !('image' in receipt) && !('imageKey' in receipt)));
+  assert.equal(ledger.firebasePaths.length, beforeMetadata);
+  assert.equal((await ledger.call('GET /api/personal-receipts/:id/image', { id: receiptId, userId: 'other' })).status, 404);
+  assert.equal((await ledger.call('GET /api/personal-receipts/:id/image', { id: receiptId })).body.image, body.receiptImage);
+  assert.equal((await ledger.call('GET /api/personal-receipts/:id/image', { id: 'legacy-photo' })).body.image, ledger.legacyImage);
+  const exportState = await ledger.call('GET /api/state');
+  assert.equal(exportState.body.personalReceipts[0].image, body.receiptImage);
+
+  const backup = await ledger.call('POST /api/backups/run', { backupSecret: 'fixture-backup-secret' });
+  assert.equal(backup.status, 201);
+  const copy = ledger.backups.get(backup.body.backupId);
+  assert.equal(copy.personalReceipts[0].image, body.receiptImage);
+  assert.equal(copy.personalReceipts[1].image, ledger.legacyImage);
+  assert.equal('imageKey' in copy.personalReceipts[0], false);
+  assert.ok(ledger.firebasePaths.includes('/backups.json?shallow=true'));
+
+  assert.equal((await ledger.call('DELETE /api/budget-expenses/:id', { id: body.id })).status, 204);
+  assert.equal(ledger.images.size, 0);
+  assert.equal(copy.personalReceipts[0].image, body.receiptImage);
+  assert.deepEqual(ledger.data(), ledger.initial);
 });
