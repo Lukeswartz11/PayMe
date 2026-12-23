@@ -347,6 +347,38 @@ app.post('/api/auth/signup', authRateLimit, async (req, res) => {
   }
 });
 
+async function saveSignIn(data, user, remember) {
+  if (!firebaseDbUrl) {
+    const sessionToken = createSession(user, null, remember);
+    await writeData(data);
+    return { user: publicUser(user), sessionToken };
+  }
+
+  // Keep session writes independent of ledger size and unrelated edits.
+  const path = `/state/users/${data.users.indexOf(user)}.json`;
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const read = await firebaseFetch(path, { headers: { 'X-Firebase-ETag': 'true' } });
+    const etag = read.headers.get('etag');
+    if (!read.ok || !etag) throw new Error(`Session account read failed: ${read.status}`);
+    const current = await read.json();
+    if (!current || current.id !== user.id || current.salt !== user.salt ||
+        current.passwordHash !== user.passwordHash || getUserLoginName(current) !== getUserLoginName(user)) {
+      return null;
+    }
+    const sessionToken = createSession(current, null, remember);
+    const write = await firebaseFetch(path, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json', 'if-match': etag },
+      body: JSON.stringify(current),
+    });
+    await write.body?.cancel();
+    if (write.status === 412) continue;
+    if (!write.ok) throw new Error(`Session account write failed: ${write.status}`);
+    return { user: publicUser(current), sessionToken };
+  }
+  return null;
+}
+
 app.post('/api/auth/signin', authRateLimit, async (req, res) => {
   try {
     const name = String(req.body?.name || '').trim();
@@ -354,9 +386,9 @@ app.post('/api/auth/signin', authRateLimit, async (req, res) => {
     const data = await readPreparedData();
     const user = data.users.find((candidate) => getUserLoginName(candidate) === name.toLowerCase());
     if (!user || !validPassword(password, user)) return res.status(401).json({ error: 'Incorrect first name or password.' });
-    const sessionToken = createSession(user, res, Boolean(req.body?.remember));
-    await writeData(data);
-    res.json({ user: publicUser(user), sessionToken });
+    const session = await saveSignIn(data, user, Boolean(req.body?.remember));
+    if (!session) return res.status(409).json({ error: 'Account changed. Please sign in again.' });
+    res.json(session);
   } catch (error) {
     console.error('POST /api/auth/signin error:', error);
     res.status(500).json({ error: 'Could not sign in.' });
