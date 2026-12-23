@@ -297,7 +297,10 @@ async function deleteExpenseById(id) {
 
 async function deleteSettlementById(id) {
   const response = await apiFetch(`/api/settlements/${encodeURIComponent(id)}`, { method: 'DELETE' });
-  if (!response.ok) throw new Error('Could not delete payment');
+  if (!response.ok) {
+    const payload = await response.json().catch(() => null);
+    throw new Error(payload?.error || `Could not delete payment (HTTP ${response.status}).`);
+  }
 }
 
 async function deletePersonByName(name) {
@@ -1531,14 +1534,17 @@ billsTransferMenu.addEventListener('click', (event) => { if (event.target === bi
 payNowMenu.addEventListener('click', (event) => { if (event.target === payNowMenu) payNowMenu.hidden = true; });
 
 async function deletePayment(id) {
+  let deleted = false;
   try {
     await deleteSettlementById(id);
+    deleted = true;
     state.settlements = state.settlements.filter((payment) => payment.id !== id);
     noteLedgerMutation();
     renderAll();
   } catch (error) {
     console.error(error);
-    alert('Could not delete payment. Please try again.');
+    alert(deleted ? 'Payment deleted. Refresh to see the updated history.'
+      : error.message || 'Could not confirm deletion. Refresh payment history.');
   }
 }
 

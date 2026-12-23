@@ -309,11 +309,13 @@ async function requireDeveloper(request, response, next) {
 
 async function writeData(data) {
   if (firebaseDbUrl) {
-    const response = await firebaseFetch('/state.json?print=silent', {
+    if (!data.__firebaseEtag) throw new Error('Missing ledger revision.');
+    const response = await firebaseFetch('/state.json', {
       method: 'PUT',
-      headers: { 'Content-Type': 'application/json', 'if-match': data.__firebaseEtag || '*' },
+      headers: { 'Content-Type': 'application/json', 'if-match': data.__firebaseEtag },
       body: JSON.stringify(data),
     });
+    await response.body?.cancel();
     if (response.status === 412) throw new Error('Data changed on another device. Refresh and try again.');
     if (!response.ok) throw new Error(`Firebase write failed: ${response.status}`);
     return;
@@ -848,7 +850,7 @@ app.post('/api/expenses', requireAuth, async (req, res) => {
     expense.createdBy = user.id;
     expense.createdAt = new Date().toISOString();
     delete expense.reminders;
-    const result = await updateSharedBills(data, (expenses) => {
+    const result = await updateLedgerList(data, 'expenses', (expenses) => {
       const existing = expenses.find((item) => item?.id === expense.id);
       if (existing) {
         const same = ['createdBy', 'paidBy', 'category', 'amount', 'desc', 'date', 'month']
@@ -867,36 +869,42 @@ app.post('/api/expenses', requireAuth, async (req, res) => {
   }
 });
 
-async function updateSharedBills(data, change) {
-  // Compare and update just shared bills, independent of receipts and sessions.
-  const path = '/state/expenses.json';
+async function updateLedgerList(data, collection, change) {
+  // Retry only the affected list. Recheck ownership and duplicate IDs on each attempt.
+  const path = `/state/${collection}.json`;
   for (let attempt = 0; attempt < 3; attempt++) {
-    let expenses = data.expenses;
+    let entries = data[collection];
     let etag;
     if (firebaseDbUrl) {
       const read = await firebaseFetch(path, { headers: { 'X-Firebase-ETag': 'true' } });
       etag = read.headers.get('etag');
-      if (!read.ok || !etag) throw new Error(`Shared bill read failed: ${read.status}`);
-      expenses = (await read.json()) ?? [];
-      if (!Array.isArray(expenses)) throw new Error('Unexpected shared bill format');
+      if (!read.ok || !etag) throw new Error(`Ledger list read failed: ${read.status}`);
+      entries = (await read.json()) ?? [];
+      if (!Array.isArray(entries)) throw new Error('Unexpected ledger list format');
     }
-    const result = change(expenses);
+    const result = change(entries);
     if (!result.write) return result;
     if (firebaseDbUrl) {
       const write = await firebaseFetch(path, {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json', 'if-match': etag },
-        body: JSON.stringify(expenses),
+        body: JSON.stringify(entries),
       });
       await write.body?.cancel();
       if (write.status === 412) continue;
-      if (!write.ok) throw new Error(`Shared bill write failed: ${write.status}`);
+      if (!write.ok) throw new Error(`Ledger list write failed: ${write.status}`);
     } else {
-      await writeData(data);
+      try {
+        await writeData(data);
+      } catch (error) {
+        if (error.message !== 'Data changed on another device. Refresh and try again.') throw error;
+        data = await readData();
+        continue;
+      }
     }
     return result;
   }
-  return { status: 409, error: 'Another bill changed. Please try again.' };
+  return { status: 409, error: 'The ledger changed. Please try again.' };
 }
 
 app.post('/api/settlements', requireAuth, async (req, res) => {
@@ -914,30 +922,28 @@ app.post('/api/settlements', requireAuth, async (req, res) => {
     payment.createdBy = req.userId;
     payment.createdAt = new Date().toISOString();
 
-    let data = req.authenticatedData;
-    for (let attempt = 0; attempt < 3; attempt += 1) {
-      const user = data.users.find((candidate) => candidate.id === req.userId);
-      if (!user) return res.status(401).json({ error: 'Account no longer exists.' });
-      if (!user.isDeveloper) payment.from = user.name;
-      const existing = data.settlements.find((candidate) => String(candidate.id) === payment.id);
+    const data = req.authenticatedData;
+    const user = data.users.find((candidate) => candidate.id === req.userId);
+    if (!user) return res.status(401).json({ error: 'Account no longer exists.' });
+    if (!user.isDeveloper) payment.from = user.name;
+    const result = await updateLedgerList(data, 'settlements', (payments) => {
+      const existing = payments.find((candidate) => candidate && String(candidate.id) === payment.id);
       if (existing) {
         const samePayment = existing.createdBy === payment.createdBy
           && ['from', 'to', 'amount', 'desc', 'date'].every((key) => existing[key] === payment[key]);
-        if (samePayment) return res.json(existing);
-        return res.status(409).json({ error: 'This payment ID is already in use.' });
+        if (samePayment) return { status: 200, payment: existing };
+        return { status: 409, error: 'This payment ID is already in use.' };
       }
-      if (!data.people.includes(payment.from) || !data.people.includes(payment.to) || payment.from === payment.to) return res.status(400).json({ error: 'Choose valid payment members.' });
-      data.settlements.unshift(payment);
-      try {
-        await writeData(data);
-        return res.status(201).json(payment);
-      } catch (error) {
-        if (error.message !== 'Data changed on another device. Refresh and try again.' || attempt === 2) throw error;
-        data = await readData();
+      if (!data.people.includes(payment.from) || !data.people.includes(payment.to) || payment.from === payment.to) {
+        return { status: 400, error: 'Choose valid payment members.' };
       }
-    }
+      payments.unshift(payment);
+      return { write: true, status: 201, payment };
+    });
+    return res.status(result.status).json(result.error ? { error: result.error } : result.payment);
   } catch (error) {
-    res.status(500).json({ error: 'Could not save payment.' });
+    console.error('POST /api/settlements error:', error);
+    res.status(500).json({ error: 'Could not confirm the payment. Check the payment log before retrying.' });
   }
 });
 
@@ -961,7 +967,7 @@ app.delete('/api/expenses/:id', requireAuth, async (req, res) => {
     const data = req.authenticatedData;
     const user = data.users.find((candidate) => candidate.id === req.userId);
     if (!user) return res.status(401).json({ error: 'Account no longer exists.' });
-    const result = await updateSharedBills(data, (expenses) => {
+    const result = await updateLedgerList(data, 'expenses', (expenses) => {
       const index = expenses.findIndex((bill) => bill && String(bill.id) === req.params.id);
       if (index < 0) return { status: 204 };
       if (!user.isDeveloper && expenses[index].createdBy !== user.id) {
@@ -980,18 +986,23 @@ app.delete('/api/expenses/:id', requireAuth, async (req, res) => {
 
 app.delete('/api/settlements/:id', requireAuth, async (req, res) => {
   try {
-    const data = await readData();
-    const { id } = req.params;
+    const data = req.authenticatedData;
     const user = data.users.find((candidate) => candidate.id === req.userId);
-    const settlement = data.settlements.find((candidate) => candidate.id === id);
     if (!user) return res.status(401).json({ error: 'Account no longer exists.' });
-    if (!settlement) return res.status(404).json({ error: 'Payment not found.' });
-    if (!user.isDeveloper && settlement.createdBy !== user.id) return res.status(403).json({ error: 'You can only delete payments you created.' });
-    data.settlements = data.settlements.filter((settlement) => settlement.id !== id);
-    await writeData(data);
+    const result = await updateLedgerList(data, 'settlements', (payments) => {
+      const index = payments.findIndex((payment) => payment && String(payment.id) === req.params.id);
+      if (index < 0) return { status: 204 };
+      if (!user.isDeveloper && payments[index].createdBy !== user.id) {
+        return { status: 403, error: 'You can only delete payments you created.' };
+      }
+      payments.splice(index, 1);
+      return { write: true, status: 204 };
+    });
+    if (result.error) return res.status(result.status).json({ error: result.error });
     res.status(204).end();
   } catch (error) {
-    res.status(500).json({ error: 'Could not delete payment.' });
+    console.error('DELETE /api/settlements error:', error);
+    res.status(500).json({ error: 'Could not confirm deletion. Refresh payment history and try again.' });
   }
 });
 
