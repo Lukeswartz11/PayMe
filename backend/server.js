@@ -830,7 +830,7 @@ app.post('/api/expenses', requireAuth, async (req, res) => {
   try {
     const data = req.authenticatedData;
     const user = data.users.find((candidate) => candidate.id === req.userId);
-    const expense = { ...req.body };
+    const expense = { ...req.body, id: String(req.body?.id || '') };
     if (!expense || !/^[a-z0-9]{6,64}$/i.test(String(expense.id || ''))) {
       return res.status(400).json({ error: 'Invalid expense.' });
     }
@@ -848,11 +848,45 @@ app.post('/api/expenses', requireAuth, async (req, res) => {
     expense.createdBy = user.id;
     expense.createdAt = new Date().toISOString();
     delete expense.reminders;
-    data.expenses.unshift(expense);
-    await writeData(data);
-    res.status(201).json(expense);
+    // Compare and update just shared bills, independent of receipts and sessions.
+    const path = '/state/expenses.json';
+    for (let attempt = 0; attempt < 3; attempt++) {
+      let expenses = data.expenses;
+      let etag;
+      if (firebaseDbUrl) {
+        const read = await firebaseFetch(path, { headers: { 'X-Firebase-ETag': 'true' } });
+        etag = read.headers.get('etag');
+        if (!read.ok || !etag) throw new Error(`Shared bill read failed: ${read.status}`);
+        expenses = (await read.json()) ?? [];
+        if (!Array.isArray(expenses)) throw new Error('Unexpected shared bill format');
+      }
+      const existing = expenses.find((item) => item?.id === expense.id);
+      if (existing) {
+        const same = ['createdBy', 'paidBy', 'category', 'amount', 'desc', 'date', 'month']
+          .every((key) => existing[key] === expense[key])
+          && JSON.stringify(existing.splitAmong) === JSON.stringify(expense.splitAmong);
+        if (same) return res.json(existing);
+        return res.status(409).json({ error: 'This bill ID is already in use. Check expense history.' });
+      }
+      expenses.unshift(expense);
+      if (firebaseDbUrl) {
+        const write = await firebaseFetch(path, {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json', 'if-match': etag },
+          body: JSON.stringify(expenses),
+        });
+        await write.body?.cancel();
+        if (write.status === 412) continue;
+        if (!write.ok) throw new Error(`Shared bill write failed: ${write.status}`);
+      } else {
+        await writeData(data);
+      }
+      return res.status(201).json(expense);
+    }
+    return res.status(409).json({ error: 'Another bill changed during saving. Please try again.' });
   } catch (error) {
-    res.status(500).json({ error: 'Could not save expense.' });
+    console.error('POST /api/expenses error:', error);
+    res.status(500).json({ error: 'Could not confirm the shared bill. Check expense history before retrying.' });
   }
 });
 

@@ -229,7 +229,10 @@ async function createExpense(expense) {
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(expense),
   });
-  if (!response.ok) throw new Error('Could not create expense');
+  if (!response.ok) {
+    const payload = await response.json().catch(() => null);
+    throw new Error(payload?.error || `Shared bill request failed (${response.status}). Check expense history.`);
+  }
   return response.json();
 }
 
@@ -713,6 +716,7 @@ function showBillsAccountTransfer(transferCents) {
 }
 
 let expenseSaveInProgress = false;
+let pendingBill = null;
 expenseForm.addEventListener('submit', async (e) => {
   e.preventDefault();
   if (expenseSaveInProgress) return;
@@ -750,24 +754,31 @@ expenseForm.addEventListener('submit', async (e) => {
     month: category === 'other' ? today.slice(0, 7) : `${year}-${month}`,
   };
 
+  const key = JSON.stringify({ ...expense, id: currentUser?.id });
+  if (pendingBill?.key === key) expense.id = pendingBill.id;
+  pendingBill = { key, id: expense.id };
   expenseSaveInProgress = true;
   const submitButton = expenseForm.querySelector('[type="submit"]');
   submitButton.disabled = true;
   try {
     const savedExpense = await createExpense(expense);
+    pendingBill = null;
+    amountInput.value = '';
+    descriptionInput.value = '';
     if (!state.expenses.some((item) => item.id === savedExpense.id)) state.expenses.unshift(savedExpense);
     noteLedgerMutation();
     if (category !== 'other' && currentUser?.isDeveloper && paidBy === currentUser.name) {
       const transferCents = billsAccountTransferCents(amount, splitAmong, currentUser.name);
       showBillsAccountTransfer(transferCents);
     }
-    amountInput.value = '';
-    descriptionInput.value = '';
     expenseForm.reportValidity && amountInput.focus();
     renderAll();
   } catch (error) {
     console.error(error);
-    alert('Could not save expense. Please try again.');
+    alert(!pendingBill ? 'Bill saved. Refresh to see it in your history.'
+      : error instanceof TypeError || error instanceof SyntaxError
+        ? 'Could not confirm the save. Check expense history before retrying.'
+        : error.message);
   } finally {
     expenseSaveInProgress = false;
     submitButton.disabled = false;
