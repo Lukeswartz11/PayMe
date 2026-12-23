@@ -848,47 +848,56 @@ app.post('/api/expenses', requireAuth, async (req, res) => {
     expense.createdBy = user.id;
     expense.createdAt = new Date().toISOString();
     delete expense.reminders;
-    // Compare and update just shared bills, independent of receipts and sessions.
-    const path = '/state/expenses.json';
-    for (let attempt = 0; attempt < 3; attempt++) {
-      let expenses = data.expenses;
-      let etag;
-      if (firebaseDbUrl) {
-        const read = await firebaseFetch(path, { headers: { 'X-Firebase-ETag': 'true' } });
-        etag = read.headers.get('etag');
-        if (!read.ok || !etag) throw new Error(`Shared bill read failed: ${read.status}`);
-        expenses = (await read.json()) ?? [];
-        if (!Array.isArray(expenses)) throw new Error('Unexpected shared bill format');
-      }
+    const result = await updateSharedBills(data, (expenses) => {
       const existing = expenses.find((item) => item?.id === expense.id);
       if (existing) {
         const same = ['createdBy', 'paidBy', 'category', 'amount', 'desc', 'date', 'month']
           .every((key) => existing[key] === expense[key])
           && JSON.stringify(existing.splitAmong) === JSON.stringify(expense.splitAmong);
-        if (same) return res.json(existing);
-        return res.status(409).json({ error: 'This bill ID is already in use. Check expense history.' });
+        if (same) return { status: 200, bill: existing };
+        return { status: 409, error: 'This bill ID is already in use. Check expense history.' };
       }
       expenses.unshift(expense);
-      if (firebaseDbUrl) {
-        const write = await firebaseFetch(path, {
-          method: 'PUT',
-          headers: { 'Content-Type': 'application/json', 'if-match': etag },
-          body: JSON.stringify(expenses),
-        });
-        await write.body?.cancel();
-        if (write.status === 412) continue;
-        if (!write.ok) throw new Error(`Shared bill write failed: ${write.status}`);
-      } else {
-        await writeData(data);
-      }
-      return res.status(201).json(expense);
-    }
-    return res.status(409).json({ error: 'Another bill changed during saving. Please try again.' });
+      return { write: true, status: 201, bill: expense };
+    });
+    return res.status(result.status).json(result.error ? { error: result.error } : result.bill);
   } catch (error) {
     console.error('POST /api/expenses error:', error);
     res.status(500).json({ error: 'Could not confirm the shared bill. Check expense history before retrying.' });
   }
 });
+
+async function updateSharedBills(data, change) {
+  // Compare and update just shared bills, independent of receipts and sessions.
+  const path = '/state/expenses.json';
+  for (let attempt = 0; attempt < 3; attempt++) {
+    let expenses = data.expenses;
+    let etag;
+    if (firebaseDbUrl) {
+      const read = await firebaseFetch(path, { headers: { 'X-Firebase-ETag': 'true' } });
+      etag = read.headers.get('etag');
+      if (!read.ok || !etag) throw new Error(`Shared bill read failed: ${read.status}`);
+      expenses = (await read.json()) ?? [];
+      if (!Array.isArray(expenses)) throw new Error('Unexpected shared bill format');
+    }
+    const result = change(expenses);
+    if (!result.write) return result;
+    if (firebaseDbUrl) {
+      const write = await firebaseFetch(path, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json', 'if-match': etag },
+        body: JSON.stringify(expenses),
+      });
+      await write.body?.cancel();
+      if (write.status === 412) continue;
+      if (!write.ok) throw new Error(`Shared bill write failed: ${write.status}`);
+    } else {
+      await writeData(data);
+    }
+    return result;
+  }
+  return { status: 409, error: 'Another bill changed. Please try again.' };
+}
 
 app.post('/api/settlements', requireAuth, async (req, res) => {
   try {
@@ -949,18 +958,23 @@ app.post('/api/people', requireAuth, requireDeveloper, async (req, res) => {
 
 app.delete('/api/expenses/:id', requireAuth, async (req, res) => {
   try {
-    const data = await readData();
-    const { id } = req.params;
+    const data = req.authenticatedData;
     const user = data.users.find((candidate) => candidate.id === req.userId);
-    const expense = data.expenses.find((candidate) => candidate.id === id);
     if (!user) return res.status(401).json({ error: 'Account no longer exists.' });
-    if (!expense) return res.status(404).json({ error: 'Expense not found.' });
-    if (!user.isDeveloper && expense.createdBy !== user.id) return res.status(403).json({ error: 'You can only delete expenses you created.' });
-    data.expenses = data.expenses.filter((expense) => expense.id !== id);
-    await writeData(data);
+    const result = await updateSharedBills(data, (expenses) => {
+      const index = expenses.findIndex((bill) => bill && String(bill.id) === req.params.id);
+      if (index < 0) return { status: 204 };
+      if (!user.isDeveloper && expenses[index].createdBy !== user.id) {
+        return { status: 403, error: 'You can only delete expenses you created.' };
+      }
+      expenses.splice(index, 1);
+      return { write: true, status: 204 };
+    });
+    if (result.error) return res.status(result.status).json({ error: result.error });
     res.status(204).end();
   } catch (error) {
-    res.status(500).json({ error: 'Could not delete expense.' });
+    console.error('DELETE /api/expenses error:', error);
+    res.status(500).json({ error: 'Could not confirm deletion. Refresh expense history and try again.' });
   }
 });
 

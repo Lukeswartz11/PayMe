@@ -289,7 +289,10 @@ async function createPerson(name) {
 
 async function deleteExpenseById(id) {
   const response = await apiFetch(`/api/expenses/${encodeURIComponent(id)}`, { method: 'DELETE' });
-  if (!response.ok) throw new Error('Could not delete expense');
+  if (!response.ok) {
+    const payload = await response.json().catch(() => null);
+    throw new Error(payload?.error || `Could not delete expense (HTTP ${response.status}).`);
+  }
 }
 
 async function deleteSettlementById(id) {
@@ -786,14 +789,17 @@ expenseForm.addEventListener('submit', async (e) => {
 });
 
 async function deleteExpense(id) {
+  let deleted = false;
   try {
     await deleteExpenseById(id);
+    deleted = true;
     state.expenses = state.expenses.filter((x) => x.id !== id);
     noteLedgerMutation();
     renderAll();
   } catch (error) {
     console.error(error);
-    alert('Could not delete expense. Please try again.');
+    alert(deleted ? 'Expense deleted. Refresh to see the updated history.'
+      : error.message || 'Could not confirm deletion. Refresh expense history.');
   }
 }
 
