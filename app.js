@@ -2662,5 +2662,20 @@ function renderAll() {
   renderBudget();
 }
 
+// Retire only PayMe's old worker, leaving other apps on this origin alone.
+async function retirePaymentAlerts() {
+  if (!navigator.serviceWorker) return;
+  const script = new URL('push-sw.js', document.baseURI);
+  const registration = await navigator.serviceWorker.getRegistration(script.href);
+  if (registration?.active?.scriptURL !== script.href) return;
+  try {
+    const subscription = await registration.pushManager?.getSubscription();
+    await subscription?.unsubscribe();
+  } finally {
+    await registration.unregister();
+  }
+}
+
 setAuthMode(authMode);
 initApp();
+retirePaymentAlerts().catch(() => {}); // Storage may be blocked in private browsing.

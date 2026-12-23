@@ -347,25 +347,25 @@ app.post('/api/auth/signup', authRateLimit, async (req, res) => {
   }
 });
 
-async function saveSignIn(data, user, remember) {
+async function updateAccount(data, user, update) {
   if (!firebaseDbUrl) {
-    const sessionToken = createSession(user, null, remember);
+    const result = update(user);
     await writeData(data);
-    return { user: publicUser(user), sessionToken };
+    return result;
   }
 
-  // Keep session writes independent of ledger size and unrelated edits.
+  // Keep account writes independent of ledger size and unrelated edits.
   const path = `/state/users/${data.users.indexOf(user)}.json`;
   for (let attempt = 0; attempt < 3; attempt++) {
     const read = await firebaseFetch(path, { headers: { 'X-Firebase-ETag': 'true' } });
     const etag = read.headers.get('etag');
-    if (!read.ok || !etag) throw new Error(`Session account read failed: ${read.status}`);
+    if (!read.ok || !etag) throw new Error(`Account read failed: ${read.status}`);
     const current = await read.json();
     if (!current || current.id !== user.id || current.salt !== user.salt ||
         current.passwordHash !== user.passwordHash || getUserLoginName(current) !== getUserLoginName(user)) {
       return null;
     }
-    const sessionToken = createSession(current, null, remember);
+    const result = update(current);
     const write = await firebaseFetch(path, {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json', 'if-match': etag },
@@ -373,10 +373,17 @@ async function saveSignIn(data, user, remember) {
     });
     await write.body?.cancel();
     if (write.status === 412) continue;
-    if (!write.ok) throw new Error(`Session account write failed: ${write.status}`);
-    return { user: publicUser(current), sessionToken };
+    if (!write.ok) throw new Error(`Account write failed: ${write.status}`);
+    return result;
   }
   return null;
+}
+
+function saveSignIn(data, user, remember) {
+  return updateAccount(data, user, (current) => ({
+    user: publicUser(current),
+    sessionToken: createSession(current, null, remember),
+  }));
 }
 
 app.post('/api/auth/signin', authRateLimit, async (req, res) => {
@@ -684,26 +691,15 @@ app.put('/api/auth/budget-settings', requireAuth, async (req, res) => {
     const selected = [...new Set(categories.filter((category) => allowed.includes(category)))];
     if (!selected.length) return res.status(400).json({ error: 'Choose at least one graph category.' });
 
-    // Firebase protects the entire state with an ETag. A simultaneous ledger
-    // update can briefly invalidate it, so retry this idempotent preference save
-    // with freshly read data after a short backoff instead of dropping the user's
-    // selection while the competing write completes.
-    for (let attempt = 0; attempt < 6; attempt += 1) {
-      const data = await readData();
-      const user = data.users.find((candidate) => candidate.id === req.userId);
-      if (!user) return res.status(401).json({ error: 'Account no longer exists.' });
-      user.budgetGraphCategories = selected;
-      try {
-        await writeData(data);
-        return res.json({ budgetGraphCategories: selected });
-      } catch (error) {
-        if (error.message === 'Data changed on another device. Refresh and try again.' && attempt < 5) {
-          await new Promise((resolve) => setTimeout(resolve, 150 * (attempt + 1)));
-          continue;
-        }
-        throw error;
-      }
-    }
+    const data = req.authenticatedData;
+    const user = data.users.find((candidate) => candidate.id === req.userId);
+    if (!user) return res.status(401).json({ error: 'Account no longer exists.' });
+    const saved = await updateAccount(data, user, (current) => {
+      current.budgetGraphCategories = selected;
+      return { budgetGraphCategories: selected };
+    });
+    if (!saved) return res.status(409).json({ error: 'Account changed. Refresh and try again.' });
+    return res.json(saved);
   } catch (error) {
     console.error('PUT /api/auth/budget-settings error:', error);
     const conflict = error.message === 'Data changed on another device. Refresh and try again.';
